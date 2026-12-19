@@ -1,5 +1,12 @@
 # Changelog — opencode-patrol
 
+## 1.2.1 — 2026-12-19（Darwin 9 维优化）
+
+- 按 Darwin Skill 2.0 的 9 维 rubric 做单 skill 优化（Phase 0.4 全量普查 → 0.5 测试 prompt → 1 基线 → 2 paired 循环 → 3 报告）。
+- **基线 80.4 / 100**；Round 1（3-0 better/clear）补失败模式处置表、3 处 CHECKPOINT、`opencode serve` 可执行命令、角色五维口径与 `workbuddy_stages` AND 副作用告警；Round 2（3-0 better/slight）增一页命令速查与纯 429 兜底命令。估计总分 ~90。
+- 真实代码缺陷修复：`stall_attempts_max` 此前写死常量导致配置无效，现改从 `patrol.stall_attempts_max` 读取，新增配置覆盖测试（203/203 通过）。
+- 新增 `test-prompts.json`（Darwin 效果评估用 3 条 prompt）与 `results.tsv`（基线/paired 裁决记录）。
+
 ## 1.2.0 — 2026-12-19（workbuddy 任务联动 / 角色 / 初始化 / automation）
 
 ### 新增

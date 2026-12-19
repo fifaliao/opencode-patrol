@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.0
+version: 1.2.1
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -264,17 +264,15 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | 会话关联的 workbuddy 任务已收口（`done`/`superseded`/`canceled`…） | 跳过（`--force` 可覆盖） | 历史会话，避免噪音 |
 | 运行中 / 近期有活动 / 已完成 / 恢复派生子会话 | 跳过 | 见「防误伤」 |
 
-**一页决策速查**（`--inspect` 分类 → 处置 → 命令）：
+**一页命令速查**（分类判据见上表；此处只给命令映射）：
 
 ```
-近期有活动(<10min)/↻resume:子会话/终态  → 跳过              → python patrol.py --inspect --explain
-outcome=interrupted / 空闲≥15min          → 原地恢复          → python patrol.py --resume --dry-run --explain
-failed + 传输/连接故障                    → 原地恢复          → 同上（演练确认后 --patrol）
-failed + 429/限流                         → 供应商规则        → --no-switch-model / --switch-only 可覆盖
-  写冷却(reset>until_next>seconds>1h) → in_place / switch / in_place_then_switch
-failed + 模型不可用                       → 换链(排除当前)    → 冷却当前模型后 --patrol
-workbuddy 在飞任务会话                    → 正常恢复(带任务上下文) → --patrol --workbuddy
-workbuddy 已收口任务会话                  → 跳过              → 确需处理才 --force
+近期活动/↻resume:子会话/终态        → 跳过              → python patrol.py --inspect
+interrupted / 空闲≥15min / 传输故障 → 原地恢复          → 先 --resume --dry-run --explain；人审确认后 --patrol
+failed + 429/限流                    → 供应商规则        → --patrol（可加 --no-switch-model / --switch-only）
+failed + 模型不可用                  → 换链(排除当前)    → --patrol（当前模型先冷却）
+workbuddy 在飞任务会话               → 恢复(带任务上下文) → --patrol --workbuddy
+workbuddy 已收口任务会话             → 跳过              → 确需处理才 --force
 ```
 
 > 纯 429/普通中断会话**不带 workbuddy 元信息**：当角色启用了 `workbuddy_stages`，它们会被两个角色同时排除。覆盖这类会话请另跑一轮不带 `--role`、且关闭任务发现的命令：
