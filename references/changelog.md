@@ -1,0 +1,50 @@
+# Changelog — opencode-patrol
+
+## 1.2.0 — 2026-12-19（workbuddy 任务联动 / 角色 / 初始化 / automation）
+
+### 新增
+- **workbuddy 任务自动发现**（`scripts/workbuddy.py`，零依赖只读）：用 opencode 会话的 `location.directory` 向上反查 `<项目>/.workbuddy/tasks.json`（默认 2 级），支持 `.tdd/config.json` 自定义 `workbuddy_dir`；可选 `workbuddy.discover_roots` 限深扫描根目录。任务 `session` 字段把「任务（task_id / tdd_key / tdd_stage / status / label / project）」与 opencode 会话关联。
+- **巡检展示**：`--inspect` 末尾输出 workbuddy 账本摘要（账本数 / 任务数 / 在飞数 / 关联会话数 / `unresolved_tasks`）；会话详情与 `--inspect --json` 的 `nodes[].sessions[].workbuddy`、`workbuddy` 段均带任务元信息。
+- **恢复联动**：任务关联会话走同一分类/恢复流程；续做指令带任务上下文；任务已收口（`done`/`superseded`/`canceled`…）的会话默认跳过（`--force` 覆盖）。
+- **过滤开关**：`--workbuddy`（只处理任务关联会话）/ `--no-workbuddy`（关闭发现）。
+- **角色分区扩展**：`roles.<role>.scope` 新增 `workbuddy_labels` / `workbuddy_stages` 维度，便于研发负责人（GREEN/YELLOW/IMPL）与测试负责人（RED）分工。
+- **首次初始化与自动化**：`--init [--install-mode shared|project]` 生成配置（自动探测本机 SQLite / 端口、双角色、automation 默认值）；`--print-automation` 生成每角色一条 cron 任务 spec（交给 `tools.automation.create`）；`--roles` 查看角色与范围；配置分层（机器级 + 项目级 `.opencode-patrol/config.json`，节点按 name 合并）。
+- **配置**：`config.example.json` 新增 `install_mode`/`project_root`/`roles`/`automation`/`workbuddy`。
+
+### 验证
+- `tests/test_patrol.py`：**202 / 202 通过**（新增 workbuddy 发现单元 + 巡检/恢复端到端 + 角色阶段分区）。
+- 真实本机 DB 冒烟：自动发现 3 个账本（mes / train / cfc）、976 任务、在飞 261；`--inspect` 输出账本段与 `unresolved_tasks`；`--resume --dry-run --workbuddy` 正确只挑任务关联会话，已收口任务跳过。
+
+## 1.0.0 — 2026-12-19（首版）
+
+### 背景
+参考 `tdd-orchestrator` 的巡检/恢复实战口径，抽取为一个**独立**的 opencode 会话巡检恢复 skill：不依赖项目账本/TDD 流程，只认 opencode 会话本身的状态与消息体错误。
+
+### 能力
+- **只读巡检**（`--inspect`）：枚举本地 + 远程节点会话，分类为运行中 / 已完成 / 中断 / 失败 / 半途停下 / 恢复派生子会话。支持 `--json`。
+- **恢复**（`--resume` / `--patrol`）：中断 / 半途停下 / 传输超时 → 原地恢复；429/限流 → **按供应商规则**恢复。
+- **429 供应商规则**（`vendor_rules[providerID]`）：`in_place`（当前模型原地恢复）/ `switch`（换回退链模型，parentID 派生继承上下文）/ `in_place_then_switch`（先原地后升级）。
+- **冷却账本**：按节点分块；`reset at` 解析、供应商 `cooldown_until_next`/`cooldown_seconds`、内置 1h 兜底；只延长不缩短；到期自动解禁。
+- **配置自检** / **冷却查看** / **恢复日志重置**。
+
+### 关键设计（踩坑固化）
+1. **错误只在消息体**：`message.error` / `info.error`；`role` 可能为 `None` → 全量遍历取最后一条带 error 的消息，禁止按 role 过滤。
+2. **近窗保护**（`recent_window_min`，默认 10 分钟）：任何近期有活动的会话一律不碰。**实证**：当前正在运行巡检的会话 `outcome` 可能是陈旧 `failed`，不加保护会被误判为可恢复而原地重发指令。
+3. **槽位只计真正运行的非终态会话**：终态僵尸会话不再占位（否则近期时间戳的失败会话占满并发位、老失败会话永远排不上）；近期终态由近窗保护单独跳过，不会被重复恢复。
+4. **防嵌套派生**：恢复日志 + 子会话标题前缀 `↻resume:`；原地恢复无消息增长 N 次转人工。
+5. **本地零依赖巡检**：本机 opencode 状态在 `~/.local/share/opencode/opencode.db`（SQLite），用 stdlib `sqlite3` 只读读取；`session_v2` 的 `idle_outcome` / `time_idle` / `time_busy` / `parent_id` 提供与 HTTP 同构的状态。
+6. **web 壳防护**：`OpenCodeClient._detect_prefix` 以「返回体为 JSON」判定有效 API，避免把 Rune web/桌面壳（根路径返回 HTML）误判为 opencode API。
+
+### 已知边界
+- 本机为 **Rune web/桌面壳**时未暴露 opencode HTTP API → 本地节点**巡检可用、恢复降级为只读上报**；需 `opencode serve`/TUI 暴露 API 才能本地恢复。
+- 服务端会话/消息单页硬上限 200；巡检按 `time_updated` 倒序 + `LIMIT` 分页，用 `--limit`/`--since-hours` 控制扫描量。
+- 直接写 opencode DB 不安全（运行中的服务器拥有 DB），故本地恢复只走 HTTP API。
+
+### 全量验证（2026-12-19）
+- `tests/test_patrol.py`（零依赖、内置 mock opencode 服务端 + 临时 SQLite）：**134 / 134 通过**。覆盖错误分类、模型引用、时钟与 reset 解析、冷却账本、会话分类、供应商策略、端到端恢复（interrupted / midwork / 传输超时 / 429 三策略 / CLI 覆盖 / 冷却优先级 / 回退链选择与整链降级 / 模型不可用换链 / 恢复日志防重复 / 原地卡死守卫 / 并发槽位 / 近窗保护 / 派发失败降级）、本地 SQLite 后端、全部 CLI 路径。
+- 真实本地 DB（1748 会话 / 143K 消息，`~/.local/share/opencode/opencode.db`）抽样 364 条 failed 会话的错误分类：传输层故障 196、限流 131、模型不可用 3、未知 34。
+
+### 首轮验证后修正（实证驱动）
+1. **传输层检测拓宽**：真实 DB 里超时错误 type 是 `provider.error`（如 "Provider response headers timed out after 60000ms"），并非总是 `provider.transport`；`provider.transport` 还会带连接类错误（"ECONNREFUSED: Unable to connect"）。原先只认 `provider.transport`+timeout，导致 66 条连接失败被误标为「未知错误」——已改为认 `provider.transport`/`provider.error`/`provider.unknown` + 超时或连接关键词收敛。
+2. **429 换链时当前模型即被冷却**：冷却当前模型后，若它是回退链首项，会被正确跳过而落到链上下一档（如 sensenova 6.8 → 6.7）——测试固化此行为。
+3. **测试暴露的 6 处断言错误**（时钟过点方向、近窗与 recent_idle 区间重叠、全局链未注入、sensenova 可用模型缺失、兜底规则被默认值覆盖）均为测试侧笔误，引擎逻辑本身正确——已全部修正为反例断言。

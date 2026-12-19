@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "description": "opencode-patrol 机器级配置。复制为 config.json 并填写本机真实值；口令一律用 ${ENV} 引用环境变量。本文件含凭证，不入版本库。",
+  "install_mode": "shared",
+  "project_root": "",
+  "cooldowns_file": "~/.config/opencode-patrol/model_cooldowns.json",
+  "journal_file": "~/.config/opencode-patrol/recovery_journal.json",
+  "nodes": [
+    {
+      "name": "local",
+      "scope": "local",
+      "base_url": "http://127.0.0.1:45278",
+      "username": "opencode",
+      "password": "${OPENCODE_SERVER_PASSWORD}",
+      "api_version": "v2",
+      "enabled": true,
+      "concurrency_limit": 4,
+      "local_db_path": "~/.local/share/opencode/opencode.db",
+      "notes": "本机 opencode 实例：巡检走 SQLite，恢复走 HTTP API（若本机为 Rune web 壳且未暴露 API，恢复降级为只读上报）。"
+    },
+    {
+      "name": "remote-a",
+      "scope": "remote",
+      "base_url": "<请填写：远程节点地址，如 https://opencode.example.com/api>",
+      "username": "<请填写：opencode 用户名>",
+      "password": "<请填写：opencode 密码>",
+      "api_version": "v2",
+      "enabled": false,
+      "concurrency_limit": 4,
+      "notes": "<请填写：节点用途>"
+    }
+  ],
+  "patrol": {
+    "min_idle_minutes": 15,
+    "recent_hours": 12.0,
+    "since_hours": 0,
+    "session_enum_limit": 1000,
+    "resume_budget_secs": 300,
+    "stall_attempts_max": 3,
+    "in_place_retry_after_cooldown": false
+  },
+  "vendor_rules": {
+    "_说明": "按 providerID 定制的 429/限流/日限额恢复规则。in_place_first=true 表示遇 429 先用当前模型原地重试；随后或 in_place_first=false 时走 fallback_chain 换链恢复。fallback_chain 条目可为 'providerID/modelID'（完整）或裸 'modelID'（视为同 provider）。",
+    "axonhub": {
+      "name": "AxonHub",
+      "in_place_first": true,
+      "in_place_retry_attempts": 1,
+      "cooldown_seconds": 3600,
+      "cooldown_until_next": "08:00",
+      "family_blackout": false,
+      "fallback_chain": ["deepseek", "qwen", "glm-5", "kimi", "MiniMax-M2"]
+    },
+    "sensenova": {
+      "name": "SenseNova",
+      "in_place_first": true,
+      "in_place_retry_attempts": 1,
+      "cooldown_seconds": 3600,
+      "cooldown_until_next": "08:00",
+      "family_blackout": false,
+      "fallback_chain": ["sensenova-6.8-flash-lite", "sensenova-6.7-flash-lite", "deepseek-v4-flash", "glm-5.2"]
+    },
+    "agnes": {
+      "name": "Agnes API Hub",
+      "in_place_first": true,
+      "in_place_retry_attempts": 1,
+      "cooldown_seconds": 3600,
+      "cooldown_until_next": "08:00",
+      "family_blackout": false,
+      "fallback_chain": ["agnes-2.5-flash", "agnes-2.0-flash"]
+    }
+  },
+  "global_model_chain": ["deepseek", "qwen", "glm-5"],
+  "default_retry_in_place": true,
+  "workbuddy": {
+    "_说明": "workbuddy 任务账本自动发现（tdd-orchestrator 系列）：默认用 opencode 会话的 location.directory 向上反查 <项目>/.workbuddy/tasks.json，无需逐项目配置；discover_roots 可额外指定扫描根目录。任务账本只读，不写、不派发。",
+    "enabled": true,
+    "scan_session_dirs": true,
+    "session_dir_up_levels": 2,
+    "discover_roots": [],
+    "max_depth": 3,
+    "max_ledgers": 50
+  },
+  "roles": {
+    "_说明": "自动化任务按角色划分：dev_lead=研发负责人、test_lead=测试负责人。scope 用 nodes/agents/directories/workbuddy_labels/workbuddy_stages 分区，避免两个任务对同一会话重复恢复；全空 = 全量（只应启用一个角色）。",
+    "dev_lead": {
+      "name": "研发负责人",
+      "owner_id": "local",
+      "scope": {"nodes": [], "agents": ["build"], "directories": [],
+                "workbuddy_labels": [], "workbuddy_stages": ["GREEN", "YELLOW", "IMPL"]}
+    },
+    "test_lead": {
+      "name": "测试负责人",
+      "owner_id": "local",
+      "scope": {"nodes": [], "agents": ["plan", "test"], "directories": [],
+                "workbuddy_labels": [], "workbuddy_stages": ["RED"]}
+    }
+  },
+  "automation": {
+    "_说明": "由技能在首次使用时通过 automation 工具创建：每角色一条 cron，执行 python patrol.py --patrol --role <role>。",
+    "enabled": true,
+    "schedule": "0 */2 * * *",
+    "roles": ["dev_lead", "test_lead"]
+  }
+}

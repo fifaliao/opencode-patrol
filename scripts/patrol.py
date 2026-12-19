@@ -1,0 +1,1829 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+patrol.py — opencode 会话巡检与中断恢复引擎（本地 + 远程，零第三方依赖）。
+
+能力：
+  --inspect        只读巡检：枚举全部节点会话，分类（运行中/完成/中断/失败/半途停下）
+  --resume         恢复中断/失败/半途停下的会话（--dry-run 只读演练）
+  --patrol         一轮完整巡检：inspect(分类) → 冷却回填 → resume
+  --check-config   配置自检（节点可达性 / 本地 DB / 供应商规则）
+  --cooldowns      查看/清理模型冷却账本
+  --reset-journal  清空恢复日志（解除防重复守卫）
+
+恢复策略：
+  · interrupted / 半途停下 / 传输超时        → 原地恢复（同一会话重发续做指令，当前模型）
+  · 429/限流/日限额（模型侧失败）             → 按「供应商规则」：当前模型原地恢复 或
+                                                换回退链下一档模型（parentID 派生子会话继承上下文）
+  · 模型不可用（no-route/退役）               → 换回退链（排除刚失败模型）
+
+设计要点（移植自 tdd-orchestrator 实战口径）：
+  · 错误只在消息体（m.error 或 m.info.error），且 role 可能为 None → 全量遍历取最后一条带 error 的
+  · running 判定：time.busy > time.idle（终态 outcome 优先）
+  · 冷却账本按节点分块；到期自动解禁
+  · 防重复派生 journal + 子会话标题前缀（防无限嵌套）+ 原地恢复无增长卡死守卫
+  · 并发槽位 + 单轮预算
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+
+# Windows 控制台 GBK 兜底
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from opencode_client import OpenCodeClient, OpenCodeError  # noqa: E402
+from local_db import LocalDB, LocalDBError, TERMINAL_OUTCOMES  # noqa: E402
+import workbuddy  # noqa: E402
+
+# ============================================================ 常量
+CONFIG_HOME = os.path.join(os.path.expanduser("~"), ".config", "opencode-patrol")
+DEFAULT_CONFIG = os.path.join(CONFIG_HOME, "config.json")
+DEFAULT_COOLDOWNS = os.path.join(CONFIG_HOME, "model_cooldowns.json")
+DEFAULT_JOURNAL = os.path.join(CONFIG_HOME, "recovery_journal.json")
+PROJECT_CONFIG_DIRNAME = ".opencode-patrol"
+DEFAULT_AUTOMATION_SCHEDULE = "0 */2 * * *"  # 每 2 小时整点（cron）
+DEFAULT_ROLES = {
+    "dev_lead": {"name": "研发负责人", "owner_id": "local",
+                 "scope": {"nodes": [], "agents": [], "directories": []}},
+    "test_lead": {"name": "测试负责人", "owner_id": "local",
+                  "scope": {"nodes": [], "agents": [], "directories": []}},
+}
+
+_RATE_LIMIT_FALLBACK_SECONDS = 3600.0
+_RESUME_INPLACE_MAX_STALL = 3
+_RECENT_WINDOW_MIN = 10  # 终态 + 近 10 分钟有活动 → 保守判定仍在执行
+RESUME_CHILD_PREFIX = "↻resume:"
+
+_RATE_LIMIT_NEEDLES = (
+    "429", "rate limit", "rate_limit", "ratelimit", "too many requests",
+    "quota exceeded", "quota", "limited to", "limit reached", "free usage limit",
+    "freeusagelimit", "provider.free-limit", "provider.rate-limit", "provider.quota",
+    "provider.free-limit", "daily limit", "request limit",
+)
+_DAILY_LIMIT_NEEDLES = (
+    "free messages", "used today's", "used today", "daily", "reset at",
+)
+_MODEL_UNAVAILABLE_NEEDLES = (
+    "provider.no-route", "not available in your country", "model is not available",
+    "model unavailable", "not available for your", "no longer available",
+    "model has been retired",
+)
+
+
+# ============================================================ 通用工具
+def _expand(path):
+    return os.path.abspath(os.path.expanduser(path or ""))
+
+
+def _expand_env(val):
+    """展开字符串里的 ${ENV} 引用。"""
+    if not isinstance(val, str):
+        return val
+
+    def rep(m):
+        name = m.group(1)
+        return os.environ.get(name, m.group(0))
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", rep, val)
+
+
+def _is_placeholder(v):
+    if not isinstance(v, str):
+        return False
+    s = v.strip()
+    return ("<请填写" in s) or ("<your" in s) or s.endswith("/PORT") or s == "PORT"
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def _fmt_ts(ts):
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(float(ts)))
+    except Exception:
+        return "?"
+
+
+# ============================================================ 错误分类
+def is_rate_limit_error(err_text):
+    et = str(err_text or "").lower()
+    if not et:
+        return False
+    if any(n in et for n in _RATE_LIMIT_NEEDLES):
+        return True
+    return any(n in et for n in _DAILY_LIMIT_NEEDLES)
+
+
+def is_model_unavailable_error(err_text):
+    et = str(err_text or "").lower()
+    return any(k in et for k in _MODEL_UNAVAILABLE_NEEDLES)
+
+
+def is_transport_timeout_text(err_text):
+    """传输层/连接层故障（网络抖动，可原地续做，非配额问题）。
+
+    实测口径：真实 opencode DB 里的超时错误 type 是 ``provider.error``
+    （如 "Provider response headers timed out after 60000ms"），并非总是
+    ``provider.transport``；而 ``provider.transport`` 也会带连接类错误
+    （如 "ECONNREFUSED: Unable to connect"）。因此认 provider.transport /
+    provider.error，并以「超时/连接」关键词收敛，避免误判其它错误。
+    """
+    et = str(err_text or "").lower()
+    if not et:
+        return False
+    timeout_needles = ("timed out", "timeout", "timedout")
+    conn_needles = (
+        "cannot connect", "unable to connect", "connection refused",
+        "connection reset", "econnrefused", "econnreset", "econnaborted",
+        "socket hang up", "network error", "getaddrinfo", "dns",
+        "unexpected eof", "closed the connection",
+    )
+    if "provider.transport" in et:
+        return any(n in et for n in timeout_needles) or any(n in et for n in conn_needles)
+    if "provider.error" in et:
+        return any(n in et for n in timeout_needles) or any(n in et for n in conn_needles)
+    if "provider.unknown" in et:
+        return any(n in et for n in conn_needles)
+    return False
+
+
+def is_model_side_failure(err_text):
+    et = str(err_text or "").lower()
+    if not et:
+        return False
+    needles = (
+        "provider.free-limit", "freeusagelimit", "free usage limit",
+        "provider.rate-limit", "rate-limit", "rate limit",
+        "provider.quota", "quota exceeded", "429",
+    ) + _MODEL_UNAVAILABLE_NEEDLES
+    if any(k in et for k in needles):
+        return True
+    return is_rate_limit_error(err_text)
+
+
+# ============================================================ 模型引用
+def model_ref_from_str(s):
+    """'providerID/modelID' -> {'providerID':..., 'id':...}；dict 原样归一。"""
+    if isinstance(s, dict):
+        if s.get("id"):
+            return {"providerID": s.get("providerID") or "", "id": s["id"]}
+        if s.get("modelID"):
+            return {"providerID": s.get("providerID") or "", "id": s["modelID"]}
+        return None
+    if not isinstance(s, str) or not s.strip():
+        return None
+    s = s.strip()
+    if "/" in s:
+        prov, mid = s.split("/", 1)
+        return {"providerID": prov, "id": mid}
+    return {"providerID": "", "id": s}
+
+
+def model_key(m):
+    r = model_ref_from_str(m)
+    if not r:
+        return ""
+    return "%s/%s" % (r.get("providerID") or "", r.get("id") or "")
+
+
+def model_provider(m):
+    r = model_ref_from_str(m)
+    return (r.get("providerID") or "") if r else ""
+
+
+def model_to_wire(m):
+    """转成 opencode create_session model 信封 {providerID, modelID}。"""
+    r = model_ref_from_str(m)
+    if not r:
+        return None
+    return {"providerID": r.get("providerID") or "", "modelID": r.get("id") or ""}
+
+
+# ============================================================ 时钟 / reset 解析
+def parse_clock_next(hhmm, now):
+    """下一个 HH:MM（本地时区，今天未到则今天，否则明天）。失败返回 None。"""
+    try:
+        h, mi = [int(x) for x in str(hhmm).split(":")[:2]]
+    except Exception:
+        return None
+    lt = time.localtime(now)
+    base = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, mi, 0, 0, 0, -1))
+    if base <= now:
+        base += 24 * 3600
+    return base
+
+
+def parse_reset_at(err_text, now):
+    """从错误文本抽取重置时间戳（Unix 秒）；解析失败返回 None。"""
+    et = str(err_text or "")
+    m = re.search(r"reset\s+(?:at|time)?[:\s]*([^\n.,;]+)", et, re.I)
+    if not m:
+        return None
+    cand = m.group(1).strip().strip("\"'“”")
+    ts = None
+    try:
+        from dateutil import parser as _dtp
+        ts = _dtp.parse(cand, fuzzy=True).timestamp()
+    except Exception:
+        pass
+    if ts is None and "T" in cand:
+        try:
+            import datetime as _dt
+            ts = _dt.datetime.fromisoformat(cand).timestamp()
+        except Exception:
+            pass
+    if ts is None:
+        try:
+            mm = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?\b", cand, re.I)
+            if mm:
+                h, mi = int(mm.group(1)), int(mm.group(2))
+                ap = (mm.group(3) or "").lower()
+                if ap == "am" and h == 12:
+                    h = 0
+                elif ap == "pm" and h != 12:
+                    h += 12
+                ts = parse_clock_next("%02d:%02d" % (h, mi), now)
+            else:
+                hm = re.search(r"\b(\d{1,2})\s*(am|pm)\b", cand, re.I)
+                if hm:
+                    h = int(hm.group(1))
+                    ap = hm.group(2).lower()
+                    if ap == "am" and h == 12:
+                        h = 0
+                    elif ap == "pm" and h != 12:
+                        h += 12
+                    if 0 <= h <= 23:
+                        ts = parse_clock_next("%02d:00" % h, now)
+        except Exception:
+            ts = None
+    if ts is None:
+        return None
+    try:
+        ts = float(ts)
+    except Exception:
+        return None
+    if ts < now + 60.0:
+        ts = now + 60.0
+    if ts > now + 48 * 3600.0:
+        ts = now + 48 * 3600.0
+    return ts
+
+
+# ============================================================ 冷却账本
+def _read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_cooldowns(path):
+    d = _read_json(path, {})
+    return d if isinstance(d, dict) else {}
+
+
+def save_cooldowns(path, data):
+    try:
+        _atomic_write_json(path, data)
+    except Exception as e:
+        print("[warn] 冷却账本写入失败: %s" % e, file=sys.stderr)
+
+
+def node_block(cooldowns, node=""):
+    if not node:
+        return cooldowns
+    nodes = cooldowns.get("_nodes")
+    if not isinstance(nodes, dict):
+        nodes = {}
+        cooldowns["_nodes"] = nodes
+    blk = nodes.get(node)
+    if not isinstance(blk, dict):
+        blk = {}
+        nodes[node] = blk
+    return blk
+
+
+def cooldown_until_of(rec):
+    if isinstance(rec, dict):
+        try:
+            return float(rec.get("cooldown_until") or 0)
+        except Exception:
+            return 0.0
+    try:
+        return float(rec or 0)
+    except Exception:
+        return 0.0
+
+
+def write_cooldown(cd, key, until, reason, now):
+    prev = cd.get(key)
+    prev_until = cooldown_until_of(prev)
+    if prev_until and prev_until > until:
+        until = prev_until  # 只延长不缩短
+    rec = prev if isinstance(prev, dict) else {}
+    rec.update({
+        "cooldown_until": float(until),
+        "cooldown_reason": reason,
+        "hit_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "consecutive_failures": int(rec.get("consecutive_failures") or 0) + 1,
+    })
+    cd[key] = rec
+    return rec
+
+
+def cooldown_until(cooldowns, key):
+    return cooldown_until_of((cooldowns or {}).get(key))
+
+
+def is_model_cooled(cooldowns, m, now, node=""):
+    """返回 (cooled, until_ts, reason)。"""
+    key = model_key(m)
+    if not key:
+        return False, 0.0, ""
+    cd = node_block(cooldowns, node)
+    u = cooldown_until(cd, key)
+    if u > now:
+        rec = cd.get(key) or {}
+        return True, u, str(rec.get("cooldown_reason") or "")
+    return False, 0.0, ""
+
+
+def earliest_unlock(cooldowns, refs, now, node=""):
+    cd = node_block(cooldowns, node)
+    earliest = 0.0
+    for m in refs:
+        u = cooldown_until(cd, model_key(m))
+        if u and u > now:
+            if earliest == 0.0 or u < earliest:
+                earliest = u
+    return earliest
+
+
+# ============================================================ 恢复日志（journal）
+def load_journal(path):
+    d = _read_json(path, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("sessions", {})
+    d.setdefault("inplace", {})
+    d.setdefault("children", {})
+    return d
+
+
+def save_journal(path, data):
+    try:
+        _atomic_write_json(path, data)
+    except Exception as e:
+        print("[warn] 恢复日志写入失败: %s" % e, file=sys.stderr)
+
+
+# ============================================================ 配置 / 节点
+class Config:
+    def __init__(self, raw):
+        self.raw = raw
+        self.cooldowns_file = _expand(_expand_env(raw.get("cooldowns_file") or DEFAULT_COOLDOWNS))
+        self.journal_file = _expand(_expand_env(raw.get("journal_file") or DEFAULT_JOURNAL))
+        self.patrol = raw.get("patrol") or {}
+        self.vendor_rules = raw.get("vendor_rules") or {}
+        self.nodes = raw.get("nodes") or []
+        self.global_model_chain = raw.get("global_model_chain") or []
+        self.default_retry_in_place = bool(raw.get("default_retry_in_place", True))
+        # 角色（研发负责人 / 测试负责人）与安装/自动化元信息
+        self.roles = raw.get("roles") or {}
+        self.install_mode = raw.get("install_mode") or "shared"
+        self.project_root = raw.get("project_root") or ""
+        self.automation = raw.get("automation") or {}
+        # workbuddy 任务账本自动发现（tdd-orchestrator 系列）
+        self.workbuddy = raw.get("workbuddy") or {}
+
+    def node_spec(self, name):
+        for n in self.nodes:
+            if n.get("name") == name:
+                return n
+        return None
+
+    def vendor_rule(self, provider):
+        p = (provider or "").strip()
+        if not p:
+            return {}
+        r = self.vendor_rules.get(p)
+        if isinstance(r, dict):
+            return r
+        # providerID 大小写/别名容错
+        for k, v in self.vendor_rules.items():
+            if k.startswith("_"):
+                continue
+            if isinstance(v, dict) and k.lower() == p.lower():
+                return v
+        return {}
+
+    def role_spec(self, name):
+        """取角色定义（dev_lead / test_lead）；未知返回 {}。"""
+        if not name:
+            return {}
+        r = self.roles.get(name)
+        if isinstance(r, dict):
+            return r
+        for k, v in self.roles.items():
+            if k.startswith("_"):
+                continue
+            if isinstance(v, dict) and k.lower() == str(name).lower():
+                return v
+        return {}
+
+
+def _deep_merge(base, over):
+    """字典深合并：over 覆盖 base（dict 递归、其余直接替换）。"""
+    if not isinstance(base, dict) or not isinstance(over, dict):
+        return over
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _merge_nodes(base_nodes, over_nodes):
+    """按 name 合并节点列表：项目节点覆盖同名机器节点，新增则追加。"""
+    if not isinstance(over_nodes, list):
+        return base_nodes
+    if not isinstance(base_nodes, list):
+        return over_nodes
+    by_name = {}
+    order = []
+    for n in base_nodes:
+        if isinstance(n, dict) and n.get("name"):
+            by_name[n["name"]] = n
+            order.append(n["name"])
+    for n in over_nodes:
+        if not isinstance(n, dict):
+            continue
+        nm = n.get("name")
+        if nm and nm in by_name:
+            by_name[nm] = _deep_merge(by_name[nm], n)
+        elif nm:
+            by_name[nm] = n
+            order.append(nm)
+    return [by_name[nm] for nm in order]
+
+
+def merge_config(machine, project):
+    """机器级(共用) 与 项目级 配置合并：项目覆盖机器，nodes 按 name 合并。"""
+    if not isinstance(project, dict) or not project:
+        return machine
+    out = dict(machine or {})
+    for k, v in project.items():
+        if k == "nodes":
+            out["nodes"] = _merge_nodes(out.get("nodes"), v)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def project_config_path(project_dir):
+    return os.path.join(_expand(project_dir), PROJECT_CONFIG_DIRNAME, "config.json")
+
+
+def load_config(path=None, project_dir=None):
+    """加载配置。
+
+    path 缺省 → 机器级(共用) ~/.config/opencode-patrol/config.json。
+    project_dir 给定 → 叠加 <project>/.opencode-patrol/config.json（项目自己用，
+                       覆盖机器级；nodes 按 name 合并）。二者皆缺 → 报错并引导 --init。
+    """
+    machine_path = _expand(path or os.environ.get("OPENCODE_PATROL_CONFIG") or DEFAULT_CONFIG)
+    raw = _read_json(machine_path, None)
+    if not isinstance(raw, dict):
+        # 项目级优先：若机器级缺失但项目级存在，仍可用
+        if project_dir:
+            pj = _read_json(project_config_path(project_dir), None)
+            if isinstance(pj, dict):
+                raw = pj
+                machine_path = project_config_path(project_dir)
+        if not isinstance(raw, dict):
+            raise SystemExit(
+                "❌ 未找到配置: %s\n"
+                "  首次使用请先初始化：\n"
+                "    python patrol.py --init                       # 共用（全局）\n"
+                "    python patrol.py --init --install-mode project --project <项目目录>\n"
+                "  或把 config.example.json 复制到 %s 并填写本机真实值；\n"
+                "  或用 --config <path> / 环境变量 OPENCODE_PATROL_CONFIG 指定。" % (machine_path, DEFAULT_CONFIG)
+            )
+    if project_dir:
+        pj = _read_json(project_config_path(project_dir), None)
+        if isinstance(pj, dict):
+            raw = merge_config(raw, pj)
+            raw.setdefault("install_mode", "project")
+            raw.setdefault("project_root", _expand(project_dir))
+    cfg = Config(raw)
+    cfg._path = machine_path
+    # 近窗保护窗口可配置（默认 10 分钟）
+    try:
+        w = int((cfg.patrol or {}).get("recent_window_min") or 0)
+        if w > 0:
+            global _RECENT_WINDOW_MIN
+            _RECENT_WINDOW_MIN = w
+    except Exception:
+        pass
+    return cfg
+
+
+class Node:
+    """节点抽象：本地 SQLite 优先（只读巡检），HTTP 客户端用于恢复。"""
+
+    def __init__(self, spec, cfg):
+        self.spec = spec
+        self.cfg = cfg
+        self.name = spec.get("name") or "node"
+        self.scope = spec.get("scope") or ("local" if spec.get("local_db_path") else "remote")
+        self.notes = spec.get("notes") or ""
+        self.concurrency_limit = int(spec.get("concurrency_limit") or 4)
+        self.directory = spec.get("default_directory") or ""
+        self._db = None
+        self._db_error = ""
+        self._cc = None
+        self._cc_checked = False
+        self._api_ok = None
+
+        dbp = spec.get("local_db_path")
+        if dbp:
+            try:
+                self._db = LocalDB(_expand_env(dbp))
+            except LocalDBError as e:
+                self._db_error = str(e)
+
+        if self.scope == "local" and self._db is None:
+            # 尝试默认本地 DB 位置
+            for cand in (
+                os.path.join(os.path.expanduser("~"), ".local", "share", "opencode", "opencode.db"),
+            ):
+                if os.path.exists(cand):
+                    try:
+                        self._db = LocalDB(cand)
+                        break
+                    except LocalDBError:
+                        pass
+
+        if spec.get("enabled", True) and spec.get("base_url") and not _is_placeholder(spec.get("base_url")):
+            self._cc = OpenCodeClient(
+                base_url=_expand_env(spec["base_url"]),
+                username=_expand_env(spec.get("username") or "opencode"),
+                password=_expand_env(spec.get("password") or ""),
+                api_version=spec.get("api_version") or "v2",
+                default_directory=self.directory,
+            )
+
+    # ---- 连接状态 ----
+    def api_available(self):
+        """HTTP API 是否真正可用（返回 JSON 健康响应）。惰性判定一次。"""
+        if self._cc is None:
+            return False
+        if self._api_ok is not None:
+            return self._api_ok
+        self._api_ok = False
+        try:
+            h = self._cc.health()
+            if isinstance(h, dict):
+                self._api_ok = True
+            elif isinstance(h, str) and h.lstrip().startswith("<"):
+                # Rune web 壳：根路径返回 HTML，不是 opencode API
+                self._api_ok = False
+        except Exception:
+            self._api_ok = False
+        return self._api_ok
+
+    def has_inspection(self):
+        return (self._db is not None) or self.api_available()
+
+    # ---- 会话读取（巡检） ----
+    def list_sessions(self, limit=1000, since_ms=0):
+        if self._db is not None:
+            return self._db.list_sessions(limit=limit, since_ms=since_ms)
+        if self.api_available():
+            cc = self._cc
+            # 分页拿会话
+            out = []
+            seen = set()
+            offset = 0
+            page = min(max(limit, 1), 200)
+            while True:
+                try:
+                    data = cc.list_sessions(limit=page, offset=offset)
+                except Exception:
+                    break
+                rows = (data.get("data") if isinstance(data, dict) else data) or []
+                if not rows:
+                    break
+                for s in rows:
+                    if not isinstance(s, dict) or not s.get("id") or s["id"] in seen:
+                        continue
+                    seen.add(s["id"])
+                    out.append(s)
+                if len(rows) < page or len(out) >= limit:
+                    break
+                offset += len(rows)
+            return out[:limit]
+        return []
+
+    def session_error_text(self, sid, session=None):
+        if self._db is not None:
+            return self._db.session_error_text(sid)
+        if self.api_available():
+            return _http_error_text(self._cc, sid)
+        return ""
+
+    def last_user_text(self, sid):
+        if self._db is not None:
+            return self._db.last_user_text(sid)
+        if self.api_available():
+            try:
+                return _http_last_user_text(self._cc, sid)
+            except Exception:
+                return ""
+        return ""
+
+    def message_count(self, sid):
+        if self._db is not None:
+            return self._db.message_count(sid)
+        if self.api_available():
+            try:
+                return len(self._cc.list_messages(sid, limit=200))
+            except Exception:
+                return 0
+        return 0
+
+    def available_models(self):
+        if self.api_available():
+            try:
+                return self._cc.available_models() or set()
+            except Exception:
+                return set()
+        return set()
+
+    # ---- 恢复动作（需要 HTTP API） ----
+    def cc(self):
+        return self._cc
+
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+
+
+# ---------- HTTP 消息直读辅助 ----------
+def _http_messages(cc, sid):
+    try:
+        rows = cc.list_messages(sid, limit=200) or []
+        if isinstance(rows, dict):
+            rows = rows.get("data") or []
+        return rows
+    except Exception:
+        return []
+
+
+def _msg_error_of(m):
+    if not isinstance(m, dict):
+        return None
+    e = m.get("error")
+    if isinstance(e, dict) and e:
+        return e
+    info = m.get("info")
+    if isinstance(info, dict):
+        e = info.get("error")
+        if isinstance(e, dict) and e:
+            return e
+    return None
+
+
+def _http_error_text(cc, sid):
+    last = None
+    for m in _http_messages(cc, sid):
+        e = _msg_error_of(m)
+        if e:
+            last = e
+    if not last:
+        return ""
+    etype = str(last.get("type") or "")
+    emsg = str(last.get("message") or "")
+    return ("%s: %s" % (etype, emsg)).strip(": ").strip()
+
+
+def _http_last_user_text(cc, sid, cap=4000):
+    for m in reversed(_http_messages(cc, sid)):
+        info = m.get("info") if isinstance(m.get("info"), dict) else m
+        role = str(info.get("role") or info.get("type") or "").lower()
+        if role != "user":
+            continue
+        txt = OpenCodeClient.extract_text(m).strip()
+        if txt:
+            return txt[:cap]
+    return ""
+
+
+# ============================================================ 会话状态判定
+def _outcome_of(s):
+    return str(s.get("outcome") or "").lower()
+
+
+def _time_of(s):
+    t = s.get("time") or {}
+    return t if isinstance(t, dict) else {}
+
+
+def _ms_of(v):
+    try:
+        return int(v) if isinstance(v, (int, float)) else 0
+    except Exception:
+        return 0
+
+
+def is_running(s):
+    """运行信号（纯时间判定，供槽位计数）：time.busy>idle 或 updated>idle+1000。
+
+    与 resume 主循环同口径：不因 outcome 终态短路——终态但近期有活动的会话
+    可能刚恢复/刚结束（outcome 未回写），仍应保守计占并发位。
+    """
+    t = _time_of(s)
+    upd, idle, busy = _ms_of(t.get("updated")), _ms_of(t.get("idle")), _ms_of(t.get("busy"))
+    if busy and (not idle or busy > idle):
+        return True
+    if upd and idle and upd > idle + 1000:
+        return True
+    return False
+
+
+def _recent_activity(s, now_m, window_min=None):
+    """近窗保护：该会话最近 window_min 分钟内有活动（updated 晚于窗口起点）。
+
+    任何「近期有活动」的会话一律不碰——可能是正在执行、刚恢复、或刚结束
+    （outcome 未回写）。实证：当前正在运行巡检的会话 outcome 可能是陈旧的
+    failed，若不以此保护会被误判为可恢复而原地重发指令。
+    """
+    w = (window_min or _RECENT_WINDOW_MIN) * 60 * 1000
+    upd = _ms_of(_time_of(s).get("updated"))
+    return bool(upd) and (now_m - upd) <= w
+
+
+def occupies_slot(s, now_m):
+    """会话是否仍占并发位：仅「非终态且正在运行」的会话占位。
+
+    终态会话（failed/succeeded/interrupted…）已结束，不再占位——否则近期更新过
+    时间戳的僵尸失败会话会把并发位全部占满、老失败会话永远排不上。近期终态会话
+    已由 classify_session 的近窗保护单独跳过（不会被重复恢复），故无需在此计占。
+    """
+    if _outcome_of(s) in TERMINAL_OUTCOMES:
+        return False
+    return is_running(s)
+
+
+def classify_session(s, now_m, min_idle_ms, recent_ms):
+    """返回 (kind, reason)。
+
+    kind ∈ {running, recent_terminal, done, interrupted, failed, midwork, stale}
+    """
+    outcome = _outcome_of(s)
+    upd = _ms_of(_time_of(s).get("updated"))
+    title = s.get("title") or ""
+    # 恢复派生的子会话：不二次恢复（防无限嵌套）
+    if title.startswith(RESUME_CHILD_PREFIX):
+        return "recovered_child", "恢复派生的子会话，跳过（防嵌套派生）"
+    # 近窗保护：近期有活动的会话不碰（运行中 / 刚恢复 / 刚结束）
+    if _recent_activity(s, now_m):
+        return "recent_terminal", "近期有活动（可能运行中/刚结束），本轮跳过"
+    if outcome == "interrupted":
+        return "interrupted", "outcome=interrupted（可恢复中断）"
+    if outcome == "failed" or outcome == "error":
+        return "failed", "outcome=failed（失败待判定错误类型）"
+    if outcome in ("succeeded", "completed", "canceled"):
+        return "done", "已完成（%s）" % outcome
+    # outcome 空 / 非终态：判断是否半途停下
+    if not upd:
+        return "stale", "无更新时间，跳过"
+    if recent_ms and upd < (now_m - recent_ms):
+        return "stale", "超出 recent 窗口（%s），跳过" % _fmt_ts(upd / 1000.0)
+    idle_ms = (now_m - upd)
+    if idle_ms >= min_idle_ms:
+        return "midwork", "半途停下（空闲 %d 分钟）" % int(idle_ms / 60000)
+    return "recent_idle", "刚停止（空闲 %d 分钟 < 阈值），下轮再看" % int(idle_ms / 60000)
+
+
+# ============================================================ 续做指令
+def build_resume_prompt(s, directory="", node_note="", wb_task=None):
+    title = (s.get("title") or "")[:80]
+    wb = wb_task if wb_task is not None else s.get("workbuddy")
+    wb_line = ""
+    if wb:
+        line = workbuddy.wb_line(wb)
+        if line:
+            wb_line = "（workbuddy 任务：%s）\n" % line
+    return (
+        "你之前的工作「%s」被中断了。%s请继续把它做完：\n"
+        "第一步先只读确认现状（git status --short、git log -5 --oneline、git diff --stat HEAD）；\n"
+        "若已完成，确认已提交并 push（如适用）后简短汇报并停止；\n"
+        "若未完成，接着上次停下的位置继续做完，完成后按需提交/汇报。\n"
+        "工作目录：%s\n%s"
+    ) % (title or "(未命名会话)", wb_line, directory or "(未知)", node_note or "")
+
+
+# ============================================================ 角色范围
+def role_scope_match(role, session, node_name):
+    """会话是否属于该角色范围。
+
+    scope.nodes / scope.agents / scope.directories 任一非空即启用该维度过滤，
+    三个维度均为空 = 全量（单角色模式）。用于研发负责人 / 测试负责人分工，
+    避免两个角色的自动化任务对同一会话重复恢复。
+    """
+    if not role:
+        return True
+    scope = role.get("scope") or {}
+    nodes = scope.get("nodes") or []
+    agents = scope.get("agents") or []
+    dirs = scope.get("directories") or []
+    wb_labels = scope.get("workbuddy_labels") or []
+    wb_stages = scope.get("workbuddy_stages") or []
+    if not (nodes or agents or dirs or wb_labels or wb_stages):
+        return True
+    if nodes and node_name not in nodes:
+        return False
+    if agents:
+        ag = str(session.get("agent") or "").lower()
+        if ag not in [str(a).lower() for a in agents]:
+            return False
+    if dirs:
+        d = ""
+        loc = session.get("location")
+        if isinstance(loc, dict):
+            d = loc.get("directory") or ""
+        d = d or session.get("directory") or ""
+        if not any(str(d).startswith(str(x)) for x in dirs):
+            return False
+    # workbuddy 任务维度（会话已挂 workbuddy 元信息时生效）
+    wb = session.get("workbuddy") or {}
+    if wb_labels:
+        lab = str(wb.get("label") or "").lower()
+        if lab not in [str(x).lower() for x in wb_labels]:
+            return False
+    if wb_stages:
+        st = str(wb.get("tdd_stage") or "").upper()
+        if st not in [str(x).upper() for x in wb_stages]:
+            return False
+    return True
+
+
+# ============================================================ workbuddy 联动
+def _workbuddy_enabled(cfg, opts):
+    if opts.get("no_workbuddy"):
+        return False
+    return bool((cfg.workbuddy or {}).get("enabled", True))
+
+
+# ============================================================ 恢复策略
+class Patroller:
+    def __init__(self, cfg, opts):
+        self.cfg = cfg
+        self.opts = opts
+        self.cooldowns = load_cooldowns(cfg.cooldowns_file)
+        self.journal = load_journal(cfg.journal_file)
+        self.stats = {
+            "sessions": 0, "resumed": 0, "switched": 0, "skipped": 0,
+            "failed": 0, "degraded": 0,
+        }
+        self.p = cfg.patrol
+
+    # ---------- 冷却账本 ----------
+    def _save_cd(self):
+        save_cooldowns(self.cfg.cooldowns_file, self.cooldowns)
+
+    def _save_journal(self):
+        save_journal(self.cfg.journal_file, self.journal)
+
+    # ---------- 供应商规则 ----------
+    def _rule_for(self, provider):
+        return self.cfg.vendor_rule(provider)
+
+    def _strategy(self, provider, rule):
+        """决定 429 恢复策略：in_place | switch | in_place_then_switch。"""
+        if self.opts.get("no_switch_model"):
+            return "in_place"
+        if self.opts.get("switch_only"):
+            return "switch"
+        st = rule.get("strategy")
+        if st in ("in_place", "switch", "in_place_then_switch"):
+            return st
+        in_place_first = rule.get("in_place_first", self.cfg.default_retry_in_place)
+        return "in_place_then_switch" if in_place_first else "switch"
+
+    def _fallback_refs(self, provider, rule):
+        """解析回退链为 Model.Ref 列表（裸模型名视为同 provider）。"""
+        raw = rule.get("fallback_chain")
+        if not raw:
+            raw = self.cfg.global_model_chain or []
+        refs = []
+        for item in raw:
+            r = model_ref_from_str(item)
+            if not r:
+                continue
+            if not r.get("providerID"):
+                r["providerID"] = provider or ""
+            refs.append(r)
+        return refs
+
+    def _cooldown_current(self, node, m_ref, err_text, rule, now):
+        """给当前失败模型写冷却（按供应商规则 / reset 解析）。返回 until。"""
+        provider = model_provider(m_ref)
+        reset_ts = parse_reset_at(err_text or "", now)
+        if reset_ts is not None:
+            until = reset_ts
+            reason = "reset@%s" % _fmt_ts(until)
+        elif rule.get("cooldown_until_next"):
+            until = parse_clock_next(rule["cooldown_until_next"], now) or (now + _RATE_LIMIT_FALLBACK_SECONDS)
+            reason = "供应商规则(%s→%s)" % (provider or "default", rule["cooldown_until_next"])
+        elif rule.get("cooldown_seconds"):
+            until = now + float(rule["cooldown_seconds"])
+            reason = "供应商规则(%s %ds)" % (provider or "default", int(float(rule["cooldown_seconds"])))
+        else:
+            until = now + _RATE_LIMIT_FALLBACK_SECONDS
+            reason = "内置兜底(429/限流,1h)"
+        cd = node_block(self.cooldowns, node.name)
+        write_cooldown(cd, model_key(m_ref), until, reason, now)
+        return until
+
+    def _next_fallback_model(self, node, provider, rule, now):
+        """按回退链取下一个非冷却模型；整链全冷却返回 (None, earliest_until)。"""
+        refs = self._fallback_refs(provider, rule)
+        available = node.available_models()  # 空集=按全可用
+        for ref in refs:
+            cooled, _u, _r = is_model_cooled(self.cooldowns, ref, now, node=node.name)
+            if cooled:
+                continue
+            if available:
+                k1 = "%s/%s" % (ref.get("providerID") or "", ref.get("id") or "")
+                k2 = "%s/%s" % (ref.get("providerID") or "", ref.get("id") or "")
+                if k1 not in available and k2 not in available:
+                    # 尝试模糊匹配（provider 前缀可能不同）
+                    if not any(a.endswith("/" + (ref.get("id") or "")) for a in available):
+                        continue
+            return ref, 0.0
+        return None, earliest_unlock(self.cooldowns, refs, now, node=node.name)
+
+    # ---------- 动作：原地恢复 ----------
+    def _resume_in_place(self, node, s, reason):
+        sid = s.get("id") or ""
+        title = (s.get("title") or "")[:40]
+        directory = ((s.get("location") or {}).get("directory") if isinstance(s.get("location"), dict) else None) or s.get("directory") or ""
+        jkey = "%s|%s" % (node.name, sid)
+        inplace = self.journal.get("inplace") or {}
+        prev = inplace.get(jkey)
+        cur_msgs = node.message_count(sid)
+
+        # 卡死守卫：连续 N 次无增长 → 转人工
+        stalled = False
+        if prev is not None and cur_msgs is not None and cur_msgs <= int(prev.get("msgs", 0) or 0):
+            stalled = True
+
+        if self.opts.get("dry_run"):
+            if stalled and int(prev.get("attempts", 0) or 0) + 1 >= _RESUME_INPLACE_MAX_STALL:
+                print("  [stall][dry-run] %s「%s」连续无增长，将跳过转人工" % (node.name, title))
+                return False
+            print("  [dry-run] 原地恢复 %s「%s」(%s) — %s" % (node.name, title, sid, reason))
+            self.stats["resumed"] += 1
+            return True
+
+        if not node.api_available():
+            print("  [report-only] %s「%s」(%s) 需恢复（%s），但本节点未暴露 HTTP API，无法自动恢复"
+                  % (node.name, title, sid, reason))
+            self.stats["skipped"] += 1
+            return False
+
+        if stalled and int(prev.get("attempts", 0) or 0) + 1 >= _RESUME_INPLACE_MAX_STALL:
+            inplace[jkey] = {"attempts": int(prev.get("attempts", 0) or 0) + 1,
+                             "msgs": cur_msgs if cur_msgs is not None else int(prev.get("msgs", 0) or 0),
+                             "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "title": title, "node": node.name, "reason": reason[:120], "stalled": True}
+            self.journal["inplace"] = inplace
+            self._save_journal()
+            print("  [stall] %s「%s」连续 %d 次原地恢复消息数无增长，疑似卡死，跳过并转人工"
+                  % (node.name, title, int(inplace[jkey]["attempts"])))
+            self.stats["skipped"] += 1
+            return False
+
+        try:
+            prompt = build_resume_prompt(s, directory)
+            node.cc().send_prompt(sid, prompt)
+            attempts = (int(prev.get("attempts", 0) or 0) + 1) if stalled else 1
+            inplace[jkey] = {
+                "attempts": attempts,
+                "msgs": cur_msgs if cur_msgs is not None else (int(prev.get("msgs", -1)) if prev else -1),
+                "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title, "node": node.name, "reason": reason[:120],
+            }
+            self.journal["inplace"] = inplace
+            self._save_journal()
+            print("  [ok] 原地恢复 %s「%s」(%s) — %s" % (node.name, title, sid, reason))
+            self.stats["resumed"] += 1
+            return True
+        except Exception as e:
+            print("  [err] 原地恢复失败 %s「%s」: %s %s" % (node.name, title, type(e).__name__, str(e)[:100]))
+            self.stats["failed"] += 1
+            return False
+
+    # ---------- 动作：换回退链模型恢复 ----------
+    def _switch_model(self, node, s, m_ref, err_text, rule, provider, now):
+        sid = s.get("id") or ""
+        title = (s.get("title") or "")[:40]
+        directory = ((s.get("location") or {}).get("directory") if isinstance(s.get("location"), dict) else None) or s.get("directory") or ""
+
+        if not node.api_available():
+            print("  [report-only] %s「%s」需换链恢复（429/%s），但本节点未暴露 HTTP API" % (node.name, title, provider or "?"))
+            self.stats["skipped"] += 1
+            return False
+
+        # 若会话在 journal 已有派生，跳过换链（避免重复派生）——除非 --force
+        jkey_parent = "%s|%s" % (node.name, sid)
+        sessions_j = self.journal.get("sessions") or {}
+        if jkey_parent in sessions_j and not self.opts.get("force"):
+            print("  [skip] %s「%s」此前已换链派生（子会话 %s），跳过"
+                  % (node.name, title, (sessions_j[jkey_parent] or {}).get("child_sid", "?")))
+            self.stats["skipped"] += 1
+            return False
+
+        next_ref, earliest = self._next_fallback_model(node, provider, rule, now)
+        if next_ref is None:
+            print("  [degraded] %s「%s」整条回退链均处于冷却，降级暂停至 %s"
+                  % (node.name, title, _fmt_ts(earliest) if earliest else "?"))
+            self.stats["degraded"] += 1
+            return False
+
+        if self.opts.get("dry_run"):
+            print("  [dry-run] 换链恢复 %s「%s」: %s → %s（parentID 派生）"
+                  % (node.name, title, model_key(m_ref) or "?", model_key(next_ref)))
+            self.stats["switched"] += 1
+            return True
+
+        cc = node.cc()
+        child_sid = ""
+        cont = self._continue_text(node, sid, title, directory)
+        wire = model_to_wire(next_ref)
+        parent_title = RESUME_CHILD_PREFIX + (s.get("title") or "resume")[:70]
+
+        # 优先 parentID 派生（继承父会话上下文）
+        try:
+            info = cc.create_session(title=parent_title, model=wire, parent_id=sid,
+                                     directory=directory or None)
+            child_sid = _extract_session_id(info)
+            if child_sid:
+                cc.send_prompt(child_sid, cont)
+                print("  [ok] 换链恢复 %s「%s」: %s → %s（子会话 %s）"
+                      % (node.name, title, model_key(m_ref) or "?", model_key(next_ref), child_sid))
+        except Exception as e:
+            print("  [warn] parentID 派生失败（%s），降级新建会话+粘贴原指令" % str(e)[:80])
+            child_sid = ""
+
+        # 降级：新建会话 + 粘贴原任务指令
+        if not child_sid:
+            try:
+                orig = node.last_user_text(sid)
+                info = cc.create_session(title=parent_title, model=wire, directory=directory or None)
+                child_sid = _extract_session_id(info)
+                if child_sid:
+                    cc.send_prompt(child_sid, cont)
+                    print("  [ok] 换链恢复(新建) %s「%s」: → %s（子会话 %s）"
+                          % (node.name, title, model_key(next_ref), child_sid))
+            except Exception as e:
+                print("  [err] 换链恢复失败 %s「%s」: %s" % (node.name, title, str(e)[:100]))
+                self.stats["failed"] += 1
+                return False
+
+        if child_sid:
+            sessions_j[jkey_parent] = {
+                "child_sid": child_sid,
+                "from_model": model_key(m_ref),
+                "to_model": model_key(next_ref),
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "title": title, "node": node.name,
+            }
+            self.journal["sessions"] = sessions_j
+            children = self.journal.get("children") or {}
+            children["%s|%s" % (node.name, child_sid)] = sid
+            self.journal["children"] = children
+            self._save_journal()
+            self.stats["switched"] += 1
+            return True
+        self.stats["failed"] += 1
+        return False
+
+    def _continue_text(self, node, sid, title, directory):
+        """换链续做指令：优先粘贴原任务上下文，取不到用标题兜底。"""
+        txt = node.last_user_text(sid)
+        if txt:
+            return ("继续完成下面这个任务（此前因模型限流中断，已切换到回退模型）：\n\n%s\n\n"
+                    "请先只读确认现状（git status --short、git log -5 --oneline），接着上次进度完成，"
+                    "完成后按需提交并汇报。" % txt[:4000])
+        return build_resume_prompt({"title": title}, directory)
+
+    # ---------- 处理单个会话 ----------
+    def handle_session(self, node, s, now, free_slots):
+        sid = s.get("id") or ""
+        title = (s.get("title") or "")[:40]
+        kind, reason = classify_session(
+            s, now * 1000,
+            int(self.p.get("min_idle_minutes", 15)) * 60000,
+            int(float(self.p.get("recent_hours", 12.0)) * 3600 * 1000),
+        )
+        if kind in ("running", "recent_terminal", "done", "recovered_child", "recent_idle", "stale"):
+            if self.opts.get("explain") and kind in ("recovered_child", "recent_terminal", "stale"):
+                print("  [skip] %s「%s」%s" % (node.name, title, reason))
+            return
+
+        if free_slots <= 0:
+            print("  [slot] %s「%s」无空闲并发位，跳过（%s）" % (node.name, title, reason))
+            self.stats["skipped"] += 1
+            return
+
+        # 1) interrupted / midwork → 原地恢复
+        if kind in ("interrupted", "midwork"):
+            self._resume_in_place(node, s, reason)
+            return
+
+        # 2) failed → 按错误类型分流
+        if kind == "failed":
+            err_text = node.session_error_text(sid, s) or ""
+            m_ref = model_ref_from_str(s.get("model")) if s.get("model") else None
+            provider = model_provider(m_ref)
+
+            # 2a) 传输层/连接层故障 → 原地恢复
+            if is_transport_timeout_text(err_text):
+                self._resume_in_place(node, s, "传输层故障(可原地续做): " + err_text[:80])
+                return
+
+            # 2b) 模型侧失败（429/限流/日限额/模型不可用）→ 按供应商规则处置
+            if is_model_side_failure(err_text):
+                rule = self._rule_for(provider)
+                strategy = self._strategy(provider, rule)
+
+                # 模型不可用（no-route 等）：模型侧不可恢复 → 直接换链，并排除当前模型
+                if is_model_unavailable_error(err_text):
+                    if m_ref is not None:
+                        cd = node_block(self.cooldowns, node.name)
+                        write_cooldown(cd, model_key(m_ref), now + _RATE_LIMIT_FALLBACK_SECONDS,
+                                       "模型不可用(排除)", now)
+                    self._save_cd()
+                    print("  [429] %s「%s」模型不可用(%s)，换链..." % (node.name, title, provider or "?"))
+                    self._switch_model(node, s, m_ref, err_text, rule, provider, now)
+                    return
+
+                # 429/限流/日限额：先给当前模型写冷却（按供应商规则 / reset 解析）
+                if m_ref is not None:
+                    until = self._cooldown_current(node, m_ref, err_text, rule, now)
+                    self._save_cd()
+                    print("  [429] %s「%s」模型 %s 冷却至 %s（%s）"
+                          % (node.name, title, model_key(m_ref), _fmt_ts(until), rule.get("name") or provider or "-"))
+
+                # 决定策略：原地重试当前模型 或 换回退链
+                jkey = "%s|%s" % (node.name, sid)
+                inplace = self.journal.get("inplace") or {}
+                already_tried_inplace = jkey in inplace
+
+                if strategy == "in_place":
+                    self._resume_in_place(node, s, "限流-供应商规则=当前模型原地恢复: " + err_text[:80])
+                    return
+                if strategy == "in_place_then_switch" and not already_tried_inplace:
+                    self._resume_in_place(node, s, "限流-先当前模型原地重试: " + err_text[:80])
+                    return
+                # switch（或 in_place_then_switch 且原地已试过）
+                self._switch_model(node, s, m_ref, err_text, rule, provider, now)
+                return
+
+            # 2c) 无法识别的失败 → 原地恢复（带卡死守卫兜底）
+            self._resume_in_place(node, s, "失败(未知错误类型,尝试原地恢复): " + (err_text[:60] or "no-error-text"))
+            return
+
+    # ---------- 巡检一轮 ----------
+    def enabled_nodes(self):
+        nodes = []
+        for spec in self.cfg.nodes:
+            if not spec.get("enabled", True):
+                continue
+            if self.opts.get("client") and spec.get("name") != self.opts["client"]:
+                continue
+            nodes.append(Node(spec, self.cfg))
+        return nodes
+
+    def run(self):
+        now = time.time()
+        budget = float(self.p.get("resume_budget_secs", 300))
+        started = time.time()
+        role_name = self.opts.get("role") or ""
+        role = self.cfg.role_spec(role_name) if role_name else {}
+        if role_name:
+            print("[role] %s（%s）范围过滤已启用" % (role_name, role.get("name") or "-"))
+        since_hours = self.opts.get("since_hours")
+        if since_hours is None:
+            since_hours = self.p.get("since_hours", 0)
+        since_ms = int(since_hours * 3600 * 1000) if since_hours and since_hours > 0 else 0
+        limit_per_node = int(self.opts.get("limit") or self.p.get("session_enum_limit", 1000))
+
+        # 恢复：每节点处理
+        for node in self.enabled_nodes():
+            if not node.has_inspection():
+                print("[skip] 节点 %s 不可用（HTTP API 不可达%s）"
+                      % (node.name, "，本地 DB: " + node._db_error if node._db_error else ""))
+                continue
+            try:
+                sessions = node.list_sessions(limit=limit_per_node,
+                                              since_ms=(now_ms() - since_ms) if since_ms else 0)
+            except Exception as e:
+                print("[skip] 节点 %s 枚举失败: %s" % (node.name, str(e)[:100]))
+                continue
+            # workbuddy 任务账本自动发现 + 会话关联
+            if _workbuddy_enabled(self.cfg, self.opts):
+                wb_index, wb_info = workbuddy.discover(self.cfg, sessions)
+                workbuddy.annotate_sessions(sessions, wb_index)
+                if self.opts.get("explain"):
+                    print("[wb] %s 发现 %d 个账本 / %d 任务（关联会话 %d，在飞 %d）"
+                          % (node.name, wb_info.get("ledger_count", 0),
+                             wb_info.get("task_count", 0), wb_info.get("linked_sessions", 0),
+                             wb_info.get("open_tasks", 0)))
+            api_ok = node.api_available()
+            running = sum(1 for s in sessions if occupies_slot(s, now_ms()))
+            free = max(0, node.concurrency_limit - running)
+            if self.opts.get("explain"):
+                print("[scn] %s 会话 %d 条，运行 %d/%d（余 %d 位），API=%s"
+                      % (node.name, len(sessions), running, node.concurrency_limit, free,
+                         "可用" if api_ok else "不可用(仅巡检)"))
+            for s in sessions:
+                if role_name and not role_scope_match(role, s, node.name):
+                    continue
+                if self.opts.get("workbuddy_only") and not s.get("workbuddy"):
+                    continue
+                wb = s.get("workbuddy")
+                if wb and not wb.get("active") and not self.opts.get("force"):
+                    if self.opts.get("explain"):
+                        print("  [skip] %s「%s」workbuddy 任务已收口（%s），跳过"
+                              % (node.name, (s.get("title") or "")[:30], wb.get("status") or "?"))
+                    continue
+                if time.time() - started > budget:
+                    print("[budget] 达单轮预算 %ds，停止本节点剩余恢复" % int(budget))
+                    break
+                self.stats["sessions"] += 1
+                try:
+                    before = self.stats["resumed"] + self.stats["switched"]
+                    self.handle_session(node, s, time.time(), free)
+                    after = self.stats["resumed"] + self.stats["switched"]
+                    if after > before:
+                        free -= 1
+                except Exception as e:
+                    print("  [err] 处理会话异常: %s" % str(e)[:120])
+                    self.stats["failed"] += 1
+            node.close()
+        return self.stats
+
+
+def _extract_session_id(info):
+    if isinstance(info, str):
+        return ""
+    if isinstance(info, dict):
+        if info.get("id"):
+            return info["id"]
+        data = info.get("data")
+        if isinstance(data, dict) and data.get("id"):
+            return data["id"]
+    return ""
+
+
+# ============================================================ 只读巡检
+def inspect_sessions(cfg, opts):
+    now = time.time()
+    now_m = int(now * 1000)
+    min_idle_ms = int(cfg.patrol.get("min_idle_minutes", 15)) * 60000
+    recent_ms = int(float(cfg.patrol.get("recent_hours", 12.0)) * 3600 * 1000)
+    since_hours = opts.get("since_hours") if opts.get("since_hours") is not None else cfg.patrol.get("since_hours", 0)
+    since_ms = int(since_hours * 3600 * 1000) if since_hours and since_hours > 0 else 0
+    limit = int(opts.get("limit") or cfg.patrol.get("session_enum_limit", 1000))
+
+    result = {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "nodes": {}}
+    wb_enabled = _workbuddy_enabled(cfg, opts)
+    wb_ledger_info = []          # 各节点发现的账本摘要（去重展示）
+    wb_paths = []                # 发现的账本路径（用于全局索引）
+    all_session_ids = []         # 全部节点枚举到的会话 id（供 unresolved 判定）
+    wb_by_node = {}              # node -> {linked, open_linked, pending}
+    for spec in cfg.nodes:
+        if not spec.get("enabled", True):
+            continue
+        if opts.get("client") and spec.get("name") != opts["client"]:
+            continue
+        node = Node(spec, cfg)
+        if not node.has_inspection():
+            result["nodes"][node.name] = {
+                "reachable": False,
+                "error": node._db_error or ("HTTP API 不可达" if node._cc else "未配置巡检来源"),
+            }
+            continue
+        try:
+            sessions = node.list_sessions(limit=limit, since_ms=(now_ms() - since_ms) if since_ms else 0)
+        except Exception as e:
+            result["nodes"][node.name] = {"reachable": False, "error": str(e)[:160]}
+            node.close()
+            continue
+        # workbuddy 任务账本自动发现 + 会话关联
+        wb_index = None
+        wb_info = {"enabled": False, "ledger_count": 0, "task_count": 0,
+                   "linked_sessions": 0, "open_tasks": 0}
+        if wb_enabled:
+            wb_index, wb_info = workbuddy.discover(cfg, sessions)
+            workbuddy.annotate_sessions(sessions, wb_index)
+            for lg in (wb_info.get("ledgers") or []):
+                if lg not in wb_ledger_info:
+                    wb_ledger_info.append(lg)
+            for lp in (wb_info.get("ledger_paths") or []):
+                rp = os.path.normcase(os.path.abspath(lp))
+                if rp not in [os.path.normcase(os.path.abspath(x)) for x in wb_paths]:
+                    wb_paths.append(lp)
+            all_session_ids += [s.get("id") for s in sessions if s.get("id")]
+        buckets = {}
+        detail = []
+        wb_linked = 0
+        wb_pending = 0
+        for s in sessions:
+            kind, reason = classify_session(s, now_m, min_idle_ms, recent_ms)
+            buckets[kind] = buckets.get(kind, 0) + 1
+            wt = s.get("workbuddy") or {}
+            if wt:
+                wb_linked += 1
+                if wt.get("active"):
+                    wb_pending += 1
+            if opts.get("workbuddy_only") and not wt:
+                continue
+            detail.append({
+                "id": s.get("id"),
+                "title": (s.get("title") or "")[:80],
+                "outcome": _outcome_of(s),
+                "model": model_key(s.get("model")) if s.get("model") else "",
+                "updated": _fmt_ts(_ms_of(_time_of(s).get("updated")) / 1000.0) if _ms_of(_time_of(s).get("updated")) else "",
+                "kind": kind,
+                "reason": reason,
+                "workbuddy": ({"task_id": wt.get("task_id"), "tdd_key": wt.get("tdd_key"),
+                               "tdd_stage": wt.get("tdd_stage"), "status": wt.get("status"),
+                               "project": wt.get("project")} if wt else None),
+            })
+        wb_by_node[node.name] = {"linked": wb_linked, "open_linked": wb_pending}
+        result["nodes"][node.name] = {
+            "reachable": True,
+            "backend": "local-sqlite" if node._db else "http",
+            "api_available": node.api_available(),
+            "scope": node.scope,
+            "total": len(sessions),
+            "buckets": buckets,
+            "workbuddy": {"linked": wb_linked, "open_linked": wb_pending},
+            "sessions": detail,
+        }
+        node.close()
+
+    # workbuddy 全局摘要
+    wb_task_count = 0
+    wb_open_tasks = 0
+    unresolved = []
+    if wb_enabled and wb_paths:
+        gi = workbuddy.WorkbuddyIndex(wb_paths)
+        wb_task_count = len(gi.tasks)
+        wb_open_tasks = len(gi.active_tasks())
+        unresolved = [
+            {"task_id": t.get("task_id"), "tdd_key": t.get("tdd_key"),
+             "tdd_stage": t.get("tdd_stage"), "status": t.get("status"),
+             "session": t.get("session"), "project": t.get("project")}
+            for t in gi.unresolved_tasks(set(all_session_ids))
+        ]
+    result["workbuddy"] = {
+        "enabled": wb_enabled,
+        "ledger_count": len(wb_ledger_info),
+        "ledgers": wb_ledger_info,
+        "task_count": wb_task_count,
+        "open_tasks": wb_open_tasks,
+        "by_node": wb_by_node,
+        "unresolved_tasks": unresolved,
+    }
+
+    # 输出
+    if opts.get("json"):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print("═══ opencode 会话巡检 @ %s ═══" % result["generated_at"])
+    for name, n in result["nodes"].items():
+        if not n.get("reachable"):
+            print("● %s: ❌ 不可达（%s）" % (name, n.get("error")))
+            continue
+        b = n.get("buckets") or {}
+        print("● %s [%s] 共 %d 条 | 运行中 %d | 完成 %d | 中断 %d | 失败 %d | 半途停下 %d | 子会话 %d | 其他 %d"
+              % (name, n.get("backend"),
+                 n.get("total", 0),
+                 b.get("running", 0) + b.get("recent_terminal", 0),
+                 b.get("done", 0),
+                 b.get("interrupted", 0),
+                 b.get("failed", 0),
+                 b.get("midwork", 0),
+                 b.get("recovered_child", 0),
+                 n.get("total", 0) - sum(b.values())))
+        # 列出待恢复候选
+        for d in n.get("sessions", []):
+            if d["kind"] in ("interrupted", "failed", "midwork"):
+                wb = d.get("workbuddy") or {}
+                wb_tag = ""
+                if wb:
+                    wb_tag = " [wb:%s]%s" % (wb.get("task_id") or "?", wb.get("tdd_stage") or "")
+                print("   - [%s] %s「%s」model=%s %s%s"
+                      % (d["kind"], d.get("id", ""), d["title"], d.get("model") or "?", d["reason"], wb_tag))
+
+    # workbuddy 任务账本摘要
+    wb = result.get("workbuddy") or {}
+    if wb.get("enabled"):
+        print("\n◆ workbuddy 任务账本：%d 个账本 | 任务 %d | 在飞 %d | 关联会话 %d"
+              % (wb.get("ledger_count", 0), wb.get("task_count", 0),
+                 wb.get("open_tasks", 0),
+                 sum((v.get("linked") or 0) for v in (wb.get("by_node") or {}).values())))
+        for lg in wb.get("ledgers") or []:
+            print("   · 账本 %s（%s，%s）：%d 任务，关联会话 %d"
+                  % (lg.get("ledger"), lg.get("project") or "?", lg.get("repo_root") or "?",
+                     lg.get("tasks") or 0, lg.get("linked_sessions") or 0))
+        un = wb.get("unresolved_tasks") or []
+        if un:
+            print("   ⚠ %d 个在飞任务的会话未在巡检范围内（可能被 --limit 截断或属其它节点）："
+                  % len(un))
+            for t in un[:8]:
+                print("     - %s（%s · %s，会话 %s）"
+                      % (t.get("task_id") or "?", t.get("tdd_key") or "?",
+                         t.get("tdd_stage") or "?", t.get("session") or "?"))
+        if opts.get("workbuddy_only"):
+            print("   （--workbuddy：仅展示 workbuddy 关联会话）")
+    return 0
+
+
+# ============================================================ 配置自检
+def check_config(cfg, opts):
+    ok = True
+    print("═══ opencode-patrol 配置自检 ═══")
+    print("配置路径: %s" % getattr(cfg, "_path", "?"))
+    print("冷却账本: %s" % cfg.cooldowns_file)
+    print("恢复日志: %s" % cfg.journal_file)
+    print("节点数: %d，供应商规则: %d 个"
+          % (len([n for n in cfg.nodes if n.get("enabled", True)]),
+             len([k for k in cfg.vendor_rules if not k.startswith("_")])))
+    for spec in cfg.nodes:
+        name = spec.get("name")
+        if not spec.get("enabled", True):
+            print("  ○ %s: 未启用（enabled=false）" % name)
+            continue
+        node = Node(spec, cfg)
+        insp = node.has_inspection()
+        api = node.api_available()
+        flags = []
+        if node._db is not None:
+            flags.append("local-sqlite=OK")
+        if api:
+            flags.append("http-api=可用")
+        elif node._cc is not None:
+            flags.append("http-api=不可达/非API")
+        if node._db_error:
+            flags.append("db错误=" + node._db_error[:60])
+        status = "✅" if insp else "❌"
+        if not insp:
+            ok = False
+        print("  %s %s [%s] %s %s" % (status, name, node.scope, " ".join(flags), node.notes))
+        node.close()
+    # 供应商规则摘要
+    for prov, r in cfg.vendor_rules.items():
+        if prov.startswith("_") or not isinstance(r, dict):
+            continue
+        st = r.get("strategy") or ("in_place_then_switch" if r.get("in_place_first") else "switch")
+        print("  · 供应商 %s: 策略=%s 冷却=%s 回退链=%s"
+              % (prov, st,
+                 r.get("cooldown_until_next") or (str(r.get("cooldown_seconds")) + "s" if r.get("cooldown_seconds") else "1h"),
+                 " → ".join(r.get("fallback_chain") or [])))
+    # workbuddy 任务发现
+    wb_cfg = cfg.workbuddy or {}
+    wb_on = wb_cfg.get("enabled", True)
+    roots = wb_cfg.get("discover_roots") or []
+    print("  %s workbuddy 任务发现: %s%s"
+          % ("✅" if wb_on else "○", "已启用" if wb_on else "已禁用",
+             (" | 扫描根 %d 个" % len(roots)) if roots else " | 会话目录反查(默认) + 可配 discover_roots"))
+    print("结果: %s" % ("✅ 配置可用" if ok else "❌ 存在不可用节点"))
+    return 0 if ok else 1
+
+
+# ============================================================ 冷却账本 CLI
+def cmd_cooldowns(cfg, opts):
+    now = time.time()
+    cooldowns = load_cooldowns(cfg.cooldowns_file)
+    if opts.get("clear"):
+        save_cooldowns(cfg.cooldowns_file, {})
+        print("已清空冷却账本。")
+        return 0
+    print("═══ 模型冷却账本 @ %s ═══" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    nodes = cooldowns.get("_nodes")
+    printed = False
+    if isinstance(nodes, dict):
+        for nname, blk in nodes.items():
+            if not isinstance(blk, dict):
+                continue
+            for key, rec in blk.items():
+                until = cooldown_until_of(rec)
+                if until <= now:
+                    continue
+                printed = True
+                reason = rec.get("cooldown_reason", "") if isinstance(rec, dict) else ""
+                print("  ● %s / %s 冷却至 %s（剩 %d 分）— %s"
+                      % (nname, key, _fmt_ts(until), int((until - now) / 60), reason))
+    # 顶层平铺兼容
+    for key, rec in cooldowns.items():
+        if key == "_nodes":
+            continue
+        until = cooldown_until_of(rec)
+        if until > now:
+            printed = True
+            reason = rec.get("cooldown_reason", "") if isinstance(rec, dict) else ""
+            print("  ● (全局) %s 冷却至 %s — %s" % (key, _fmt_ts(until), reason))
+    if not printed:
+        print("  （当前无生效中的冷却）")
+    return 0
+
+
+# ============================================================ 首次初始化 / 自动化 / 角色
+def _detect_local_db():
+    cand = os.path.join(os.path.expanduser("~"), ".local", "share", "opencode", "opencode.db")
+    return cand if os.path.exists(cand) else ""
+
+
+def _detect_local_port():
+    p = os.path.join(os.path.expanduser("~"), ".config", "opencode", "service.json")
+    d = _read_json(p, {})
+    try:
+        port = int(d.get("port") or 0)
+    except Exception:
+        port = 0
+    return port, (d.get("password") or "")
+
+
+def build_default_config(install_mode, project_dir):
+    """生成初始化配置骨架（本地节点自动探测 + 双角色 + automation 默认）。"""
+    db = _detect_local_db()
+    port, _pw = _detect_local_port()
+    if db:
+        nodes = [{
+            "name": "local", "scope": "local", "enabled": True,
+            "base_url": ("http://127.0.0.1:%d" % port) if port else "",
+            "username": "opencode",
+            "password": "${OPENCODE_SERVER_PASSWORD}" if port else "",
+            "api_version": "v2", "concurrency_limit": 4, "local_db_path": db,
+            "notes": "本机 opencode（巡检走 SQLite；如需自动恢复请暴露 opencode serve HTTP API）",
+        }]
+    else:
+        nodes = [{
+            "name": "local", "scope": "local", "enabled": False,
+            "base_url": "http://127.0.0.1:<端口>",
+            "username": "opencode", "password": "${OPENCODE_SERVER_PASSWORD}",
+            "api_version": "v2", "concurrency_limit": 4,
+            "local_db_path": "~/.local/share/opencode/opencode.db",
+            "notes": "<请填写：本机 opencode 节点>",
+        }]
+    example = _read_json(os.path.join(_HERE, os.pardir, "config.example.json"), {})
+    vendor_rules = (example or {}).get("vendor_rules") or {}
+    return {
+        "version": 1,
+        "install_mode": install_mode,
+        "project_root": _expand(project_dir) if project_dir else "",
+        "cooldowns_file": "~/.config/opencode-patrol/model_cooldowns.json",
+        "journal_file": "~/.config/opencode-patrol/recovery_journal.json",
+        "nodes": nodes,
+        "patrol": {"min_idle_minutes": 15, "recent_hours": 12.0, "since_hours": 0,
+                   "session_enum_limit": 1000, "resume_budget_secs": 300,
+                   "recent_window_min": 10, "stall_attempts_max": 3},
+        "roles": dict(DEFAULT_ROLES),
+        "vendor_rules": vendor_rules,
+        "global_model_chain": ["deepseek", "qwen", "glm-5"],
+        "default_retry_in_place": True,
+        "automation": {
+            "enabled": True,
+            "schedule": DEFAULT_AUTOMATION_SCHEDULE,
+            "roles": ["dev_lead", "test_lead"],
+        },
+        "workbuddy": {
+            "enabled": True,
+            "scan_session_dirs": True,
+            "session_dir_up_levels": 2,
+            "discover_roots": [],
+            "max_depth": 3,
+            "max_ledgers": 50,
+        },
+    }
+
+
+def cmd_init(opts):
+    install_mode = opts.get("install_mode") or "shared"
+    project_dir = opts.get("project") or ""
+    force = bool(opts.get("force"))
+    if install_mode == "project":
+        if not project_dir:
+            print("❌ --install-mode project 需要 --project <项目目录>")
+            return 1
+        target = project_config_path(project_dir)
+    else:
+        target = DEFAULT_CONFIG
+    print("═══ opencode-patrol 初始化（%s）═══"
+          % ("共用（全局）" if install_mode == "shared" else "项目自己用"))
+    if os.path.exists(target) and not force:
+        print("配置已存在：%s" % target)
+        print("如需覆盖请加 --force。")
+        return 0
+    cfg = build_default_config(install_mode, project_dir)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    _atomic_write_json(target, cfg)
+    print("已生成配置：%s" % target)
+    print("\n下一步：")
+    print('  1) 核对配置：python patrol.py --config "%s" --check-config' % target)
+    print('  2) 只读巡检：python patrol.py --config "%s" --inspect' % target)
+    print("  3) 创建自动化任务：python patrol.py --print-automation（交给 automation 工具创建）")
+    scopes_all = all(
+        not (r.get("scope") or {}).get("nodes")
+        and not (r.get("scope") or {}).get("agents")
+        and not (r.get("scope") or {}).get("directories")
+        and not (r.get("scope") or {}).get("workbuddy_labels")
+        and not (r.get("scope") or {}).get("workbuddy_stages")
+        for r in cfg["roles"].values()
+    )
+    if scopes_all:
+        print("\n⚠️  两个角色 scope 均为全量：若同时启用自动化任务会对同一会话重复恢复。")
+        print("   请在 roles.<role>.scope 用 nodes/agents/directories/workbuddy_labels/workbuddy_stages 分区，或只启用一个角色。")
+    return 0
+
+
+def _automation_command(role_name, project_dir):
+    """生成 automation 任务的 shell 命令（绝对路径 + 角色/项目参数）。"""
+    script = os.path.join(_HERE, "patrol.py")
+    cmd = 'python "%s" --patrol --role %s' % (script, role_name)
+    if project_dir:
+        cmd += ' --project "%s"' % _expand(project_dir)
+    return cmd
+
+
+def cmd_print_automation(cfg, opts):
+    schedule = (opts.get("schedule") or (cfg.automation.get("schedule") if cfg else "")
+                or DEFAULT_AUTOMATION_SCHEDULE)
+    project_dir = opts.get("project") or ""
+    one = opts.get("role")
+    if one:
+        role_names = [one]
+    else:
+        role_names = (cfg.automation.get("roles") if cfg else None) \
+            or (list(cfg.roles.keys()) if cfg and cfg.roles else ["dev_lead", "test_lead"])
+    specs = []
+    for rn in role_names:
+        role = cfg.role_spec(rn) if cfg else {}
+        specs.append({
+            "name": "opencode-patrol:%s（%s）" % (rn, role.get("name") or rn),
+            "trigger": {"type": "cron", "cron": schedule},
+            "action": {"type": "shell", "command": _automation_command(rn, project_dir)},
+            "timeout": "10 minutes",
+        })
+    print(json.dumps(specs, ensure_ascii=False, indent=2))
+    print("\n把上面每个 spec 传给 opencode 的 automation 工具：tools.automation.create(spec)")
+    print("（每个角色一个任务，命令已含 --role；--project 用于项目级安装）")
+    if len(specs) > 1 and cfg is not None:
+        # 直接按角色名检查 scope 是否全空
+        empty_roles = []
+        for rn in role_names:
+            sc = (cfg.role_spec(rn).get("scope") or {})
+            if not (sc.get("nodes") or sc.get("agents") or sc.get("directories")
+                    or sc.get("workbuddy_labels") or sc.get("workbuddy_stages")):
+                empty_roles.append(rn)
+        if len(empty_roles) == len(role_names):
+            print("\n⚠️  所选角色 scope 均为全量：多个任务会对同一会话重复恢复。")
+            print("   请在 roles.<role>.scope 用 nodes/agents/directories/workbuddy_labels/workbuddy_stages 分区后再创建多角色任务。")
+    return 0
+
+
+def cmd_roles(cfg, opts):
+    print("═══ 角色（研发负责人 / 测试负责人）═══")
+    if not cfg.roles:
+        print("  （配置中未定义 roles；运行 --init 生成，或手工添加 roles 段）")
+        return 0
+    for name, r in cfg.roles.items():
+        if name.startswith("_"):
+            continue
+        scope = r.get("scope") or {}
+        parts = []
+        for k in ("nodes", "agents", "directories"):
+            if scope.get(k):
+                parts.append("%s=%s" % (k, ",".join(scope[k])))
+        print("  ● %s（%s）owner=%s 范围=%s"
+              % (name, r.get("name") or "-", r.get("owner_id") or "-", " ".join(parts) or "全量"))
+    return 0
+
+
+# ============================================================ 入口
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="patrol.py",
+        description="opencode 会话巡检与中断恢复（本地 + 远程；429 按供应商规则恢复）")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--inspect", action="store_true", help="只读巡检（分类统计，不写盘）")
+    g.add_argument("--resume", action="store_true", help="恢复中断/失败/半途停下的会话")
+    g.add_argument("--patrol", action="store_true", help="一轮完整巡检：分类→冷却→恢复")
+    g.add_argument("--check-config", action="store_true", help="配置自检")
+    g.add_argument("--cooldowns", action="store_true", help="查看模型冷却账本")
+    g.add_argument("--reset-journal", action="store_true", help="清空恢复日志（解除防重复守卫）")
+    g.add_argument("--init", action="store_true", help="首次初始化：生成本机配置（共用或项目级）")
+    g.add_argument("--print-automation", action="store_true", help="生成 automation 任务规格（每角色一条 cron）")
+    g.add_argument("--roles", action="store_true", help="查看角色（研发负责人 / 测试负责人）与范围")
+    ap.add_argument("--config", default="", help="配置文件路径（默认 ~/.config/opencode-patrol/config.json）")
+    ap.add_argument("--project", default="", help="项目目录（项目级安装/叠加项目配置）")
+    ap.add_argument("--install-mode", choices=["shared", "project"], default="shared",
+                    help="安装模式：shared=共用（全局）/ project=项目自己用")
+    ap.add_argument("--role", default="", help="以指定角色范围巡检（dev_lead / test_lead）")
+    ap.add_argument("--schedule", default="", help="automation cron 表达式（默认每 2 小时）")
+    ap.add_argument("--workbuddy", action="store_true", help="只处理 workbuddy 任务关联的会话")
+    ap.add_argument("--no-workbuddy", action="store_true", help="禁用 workbuddy 任务发现")
+    ap.add_argument("--client", default="", help="只处理指定节点名")
+    ap.add_argument("--since-hours", type=float, default=None, help="只处理最近 N 小时内有活动的会话")
+    ap.add_argument("--limit", type=int, default=0, help="每节点最多枚举/处理会话数")
+    ap.add_argument("--dry-run", action="store_true", help="只读演练（不实际恢复）")
+    ap.add_argument("--explain", action="store_true", help="打印详细跳过/判定原因")
+    ap.add_argument("--json", action="store_true", help="--inspect 以 JSON 输出")
+    ap.add_argument("--no-switch-model", action="store_true", help="429 只用当前模型原地恢复，不换链")
+    ap.add_argument("--switch-only", action="store_true", help="429 只换回退链模型，不在当前模型重试")
+    ap.add_argument("--force", action="store_true", help="忽略恢复日志（允许对已派生会话再次处置）")
+    ap.add_argument("--clear-cooldowns", action="store_true", help="清空冷却账本（配合 --cooldowns）")
+    args = ap.parse_args(argv)
+
+    opts = {
+        "client": args.client, "since_hours": args.since_hours,
+        "limit": args.limit, "dry_run": args.dry_run, "explain": args.explain,
+        "json": args.json, "no_switch_model": args.no_switch_model,
+        "switch_only": args.switch_only, "force": args.force,
+        "clear": args.clear_cooldowns,
+        "project": args.project, "install_mode": args.install_mode,
+        "role": args.role, "schedule": args.schedule,
+        "workbuddy_only": args.workbuddy, "no_workbuddy": args.no_workbuddy,
+    }
+
+    # --init 不需要已存在的配置
+    if args.init:
+        return cmd_init(opts)
+
+    cfg = load_config(args.config, project_dir=(args.project or None))
+
+    if args.check_config:
+        return check_config(cfg, opts)
+    if args.roles:
+        return cmd_roles(cfg, opts)
+    if args.print_automation:
+        return cmd_print_automation(cfg, opts)
+    if args.cooldowns:
+        return cmd_cooldowns(cfg, opts)
+    if args.reset_journal:
+        save_journal(cfg.journal_file, {"sessions": {}, "inplace": {}, "children": {}})
+        print("已清空恢复日志: %s" % cfg.journal_file)
+        return 0
+    if args.inspect:
+        return inspect_sessions(cfg, opts)
+
+    # --resume / --patrol
+    if args.resume or args.patrol:
+        p = Patroller(cfg, opts)
+        if args.dry_run:
+            print("═══ 恢复演练（dry-run，只读）═══")
+        st = p.run()
+        print("── 结果: 巡检 %d | 原地恢复 %d | 换链恢复 %d | 降级 %d | 跳过 %d | 失败 %d ──"
+              % (st["sessions"], st["resumed"], st["switched"], st["degraded"], st["skipped"], st["failed"]))
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+# 真实配置（含凭证）外置于 ~/.config/opencode-patrol/，不入库
+config.json
+*.bak
+*.bak-*
+__pycache__/
+*.pyc
+dist/
