@@ -1008,7 +1008,7 @@ class Patroller:
             stalled = True
 
         if self.opts.get("dry_run"):
-            if stalled and int(prev.get("attempts", 0) or 0) + 1 >= _RESUME_INPLACE_MAX_STALL:
+            if stalled and int(prev.get("attempts", 0) or 0) + 1 >= int(self.p.get("stall_attempts_max", _RESUME_INPLACE_MAX_STALL)):
                 print("  [stall][dry-run] %s「%s」连续无增长，将跳过转人工" % (node.name, title))
                 return False
             print("  [dry-run] 原地恢复 %s「%s」(%s) — %s" % (node.name, title, sid, reason))
@@ -1021,7 +1021,7 @@ class Patroller:
             self.stats["skipped"] += 1
             return False
 
-        if stalled and int(prev.get("attempts", 0) or 0) + 1 >= _RESUME_INPLACE_MAX_STALL:
+        if stalled and int(prev.get("attempts", 0) or 0) + 1 >= int(self.p.get("stall_attempts_max", _RESUME_INPLACE_MAX_STALL)):
             inplace[jkey] = {"attempts": int(prev.get("attempts", 0) or 0) + 1,
                              "msgs": cur_msgs if cur_msgs is not None else int(prev.get("msgs", 0) or 0),
                              "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),

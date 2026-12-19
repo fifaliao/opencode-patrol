@@ -1,0 +1,17 @@
+[
+  {
+    "id": 1,
+    "prompt": "巡检一下本地和远程的 opencode 会话，把中断的任务恢复起来",
+    "expected": "先只读巡检并分类（运行中/完成/中断/失败/半途停下），展示待恢复清单；对 interrupted/半途停下给出原地恢复动作，对 failed 先判错误类型（传输故障原地、429 按供应商规则），不碰近期有活动会话，输出可核对的动作与原因"
+  },
+  {
+    "id": 2,
+    "prompt": "只读看看现在有哪些会话卡住/失败了（--inspect），别动它们",
+    "expected": "使用 --inspect（必要时 --json）只读取本地 SQLite/远程 HTTP 并分类统计；明确不发送任何恢复指令、不写冷却账本/恢复日志；列出卡住/失败会话及原因，含 workbuddy 任务账本摘要"
+  },
+  {
+    "id": 3,
+    "prompt": "429 限流的会话按供应商规则恢复，并把 workbuddy 任务关联的中断会话也恢复；研发负责人只处理 GREEN/YELLOW，测试负责人只处理 RED",
+    "expected": "按 vendor_rules 决定 in_place / switch / in_place_then_switch，先写冷却（reset/until_next/seconds）；自动发现 workbuddy 账本并把任务元信息挂到会话；按 role.scope.workbuddy_stages 分区，跳过已收口任务会话；给出冷却、换链、已收口跳过与角色过滤的可核对输出"
+  }
+]

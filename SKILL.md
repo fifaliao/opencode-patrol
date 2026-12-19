@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.0
+version: 1.2.1
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -90,6 +90,8 @@ python patrol.py --print-automation --project <项目目录>           # 项目�
 tools.automation.create(spec)   # spec 即上一步 JSON 数组中的一项
 ```
 
+🔴 **CHECKPOINT**：先逐条核对 spec 的 `name`、`trigger.cron`、`action.command`（含 `--role`、`--project`），确认两个角色范围互斥后，再调用 `tools.automation.create`；不要批量创建未经确认的任务。若工具调用失败，保留 spec 文本由用户手工创建，不要自行改写命令。
+
 生成的 spec 形如（`--schedule` 可覆盖 cron，默认每 2 小时）：
 
 ```json
@@ -101,8 +103,9 @@ tools.automation.create(spec)   # spec 即上一步 JSON 数组中的一项
 }
 ```
 
-- **两个角色必须先分区**（`roles.<role>.scope` 的 `nodes` / `agents` / `directories`）：否则两条任务会对同一会话重复恢复——`--init` 与 `--print-automation` 会显式告警。分区建议：研发负责人处理 `agents:["build"]` 的会话，测试负责人处理 `agents:["plan","test"]` 的会话。
-- 角色范围三维（`nodes`/`agents`/`directories`）**均为空 = 全量**（单角色模式）。
+- **两个角色必须先分区**（`roles.<role>.scope` 的 `nodes` / `agents` / `directories` / `workbuddy_labels` / `workbuddy_stages`）：否则两条任务会对同一会话重复恢复——`--init` 与 `--print-automation` 会显式告警。分区建议：研发负责人处理 `agents:["build"]` / 阶段 `GREEN`、`YELLOW`，测试负责人处理 `agents:["plan","test"]` / 阶段 `RED`。
+- 角色范围五维（`nodes` / `agents` / `directories` / `workbuddy_labels` / `workbuddy_stages`）**均为空 = 全量**（单角色模式）；任一非空即启用该维，多维度之间是 **AND**。
+- ⚠️ `workbuddy_stages` 一旦启用，**没有 workbuddy 任务元信息的会话 `tdd_stage=""` 会被两个角色同时排除**：纯 429 会话、普通中断会话都不在任一角色范围内。需要覆盖这类会话时，另跑一轮**不带 `--role`** 的 `--patrol`（防重复由恢复日志 + `↻resume:` 前缀 + 近窗保护保障）。
 - `--project` 只在项目级安装时需要；`--role` 由自动化任务自带。
 
 ## 快速开始
@@ -122,6 +125,9 @@ python patrol.py --inspect --json > report.json     # 供自动化消费
 
 # 3) 恢复演练（只读，先看会发生什么）
 python patrol.py --resume --dry-run --explain --client local --limit 40
+
+# 🔴 CHECKPOINT：先把演练输出拿给用户确认「恢复谁 / 为什么 / 怎么恢复」；
+#    未经确认，不得执行第 4 步的实际恢复。
 
 # 4) 实际恢复一轮（按供应商规则；--role 按角色范围过滤）
 python patrol.py --patrol --explain
@@ -215,6 +221,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 ```
 
 - `scope.nodes` / `scope.agents` / `scope.directories` / `scope.workbuddy_labels` / `scope.workbuddy_stages`：任一非空即启用该维度过滤（AND）；全空 = 全量。
+- 阶段值是**可配置**的：`config.example.json` 给 dev_lead 配了 `["GREEN","YELLOW","IMPL"]`；若只要求 GREEN/YELLOW，改成 `["GREEN","YELLOW"]` 即可，test_lead 保持 `["RED"]`。两条任务的阶段集合不要重叠。
 - `agents` 大小写不敏感；`directories` 为前缀匹配（会话 `location.directory`）；`workbuddy_labels`/`workbuddy_stages` 匹配会话关联任务的 `label` / `tdd_stage`（需 workbuddy 发现开启）。
 - 自动化任务以 `--patrol --role <role>` 运行，只处理该角色范围内的会话。
 
@@ -257,6 +264,22 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | 会话关联的 workbuddy 任务已收口（`done`/`superseded`/`canceled`…） | 跳过（`--force` 可覆盖） | 历史会话，避免噪音 |
 | 运行中 / 近期有活动 / 已完成 / 恢复派生子会话 | 跳过 | 见「防误伤」 |
 
+**一页命令速查**（分类判据见上表；此处只给命令映射）：
+
+```
+近期活动/↻resume:子会话/终态        → 跳过              → python patrol.py --inspect
+interrupted / 空闲≥15min / 传输故障 → 原地恢复          → 先 --resume --dry-run --explain；人审确认后 --patrol
+failed + 429/限流                    → 供应商规则        → --patrol（可加 --no-switch-model / --switch-only）
+failed + 模型不可用                  → 换链(排除当前)    → --patrol（当前模型先冷却）
+workbuddy 在飞任务会话               → 恢复(带任务上下文) → --patrol --workbuddy
+workbuddy 已收口任务会话             → 跳过              → 确需处理才 --force
+```
+
+> 纯 429/普通中断会话**不带 workbuddy 元信息**：当角色启用了 `workbuddy_stages`，它们会被两个角色同时排除。覆盖这类会话请另跑一轮不带 `--role`、且关闭任务发现的命令：
+> ```bash
+> python patrol.py --patrol --no-workbuddy --explain
+> ```
+
 ## 429 / 限流恢复协议（按供应商）
 
 命中模型侧失败（429/限流/日限额）时：
@@ -287,15 +310,36 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | 恢复 | HTTP API 可用则执行；不可用（Rune web 壳）→ **只读上报** | HTTP API |
 | 典型 `base_url` | `http://127.0.0.1:<port>`（TUI/`opencode serve` 暴露的端口） | `https://opencode.example.com/api` |
 
-> 本机为 **Rune web/桌面壳**时，根路径返回 HTML 而非 opencode API——巡检仍走 SQLite；若需要本地恢复，请让本机 opencode 以 `opencode serve`（或 TUI 后台服务器）暴露 API，并把 `base_url` 配到该端口。
+> 本机为 **Rune web/桌面壳**时，根路径返回 HTML 而非 opencode API——巡检仍走 SQLite；若需要本地恢复，启动一个暴露 API 的 serve（示例，`<port>` 用实际端口，口令取 `~/.config/opencode/service.json` 或环境变量 `OPENCODE_SERVER_PASSWORD`）：
+>
+> ```bash
+> opencode serve --hostname 127.0.0.1 --port <port> --cors
+> ```
+>
+> 再把本地节点 `base_url` 配成 `http://127.0.0.1:<port>` 并 `--check-config` 验证 `http-api=可用`。
 
 ## 排障
 
 - **`--check-config` 报节点不可达**：确认 `base_url` 正确、口令（`${OPENCODE_SERVER_PASSWORD}`）已设置；本地节点确认 `local_db_path` 存在。
-- **恢复全是 report-only**：该节点未暴露 opencode HTTP API（如 Rune web 壳）。改用 `opencode serve`，或把该节点改为远程 HTTP 节点。
+- **恢复全是 report-only**：该节点未暴露 opencode HTTP API（如 Rune web 壳）。按「本地 vs 远程」节的 `opencode serve --hostname 127.0.0.1 --port <port> --cors` 启动服务并把 `base_url` 指向该端口，或把该节点改为远程 HTTP 节点。
 - **会话反复不恢复**：检查 `--cooldowns` 是否仍在冷却；`--reset-journal` 解除防重复守卫；`--explain` 看判定原因。
 - **`opencode.db` 很大**：巡检按 `time_updated` 倒序 + `LIMIT` 读取，只对候选会话读取消息尾；用 `--limit` / `--since-hours` 控制扫描量。
 - **JSON 输出**：`--inspect --json` 的 stdout 为纯 JSON，可直接 `| jq`。
+
+## 失败模式与处置（遇到 X → 做 Y）
+
+| 失败现象 | 立即动作 | 兜底 / 禁止 |
+|---|---|---|
+| `--check-config` 报节点不可达 | 核对 `base_url`、口令 `${OPENCODE_SERVER_PASSWORD}`、本地 `local_db_path` | `enabled:false` 的节点不枚举；不要绕过校验强行恢复 |
+| 本地 HTTP API 不可达（Rune web 壳返回 HTML） | 巡检继续走本机 SQLite；恢复降级为**只读上报** | 不要直接写 opencode DB；改用 `opencode serve` 暴露 API |
+| workbuddy 账本 `.workbuddy/tasks.json` 损坏/不可读 | 跳过该账本，继续巡检其余节点；在巡检输出中说明未计入 | 不要重写账本；不要因单个账本失败中断整轮巡检 |
+| 429 冷却或恢复日志目录不可写 | 停止恢复并报告路径错误；确认 `cooldowns_file` / `journal_file` 所在目录可写后重试 | 不要在写盘失败时继续发送续做指令（会失去防重复保护） |
+| `--init` 目标配置已存在 | 默认不覆盖，提示用户；确需重建时由用户加 `--force` | 禁止静默覆盖含凭证的现有配置 |
+| `tools.automation.create` 失败 | 保留 spec 文本，交用户手工创建 | 不要臆造命令或批量创建未确认任务 |
+| 原地恢复后消息数不增长（连续 `stall_attempts_max` 次） | 判疑似卡死 → 跳过并转人工 | 不要无限原地重发 |
+| 会话反复不恢复 | `--cooldowns` 看冷却；`--explain` 看判定；必要时 `--reset-journal` 解除防重复守卫 | `--reset-journal` / `--force` / `--clear-cooldowns` 属放宽守卫操作，**须用户先确认** |
+
+🔴 **CHECKPOINT**：上表中标注的操作（实际恢复、放宽守卫、创建自动化任务）执行前必须获得用户确认；只读环节无需确认。
 
 ## 目录结构
 
@@ -303,6 +347,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 opencode-patrol/
   SKILL.md
   config.example.json          # 机器级配置模板（复制为 ~/.config/opencode-patrol/config.json）
+  test-prompts.json            # Darwin 效果评估用测试 prompt（2-3 条）
   scripts/
     patrol.py                  # 主入口（巡检/恢复/自检/冷却）
     opencode_client.py         # 零依赖 HTTP 封装（本地+远程）
