@@ -735,6 +735,20 @@ def test_e2e_stall_guard():
     check("第3次无增长→卡死跳过（不发送）", c3 == 0, c3)
     check("卡死输出 [stall] 转人工", "[stall]" in out, out[-300:])
 
+    # 配置覆盖：stall_attempts_max=2 时第 2 次即跳过（证明配置生效，非写死常量）
+    STATE.reset()
+    STATE.sessions = [mk("ses_stall2", "卡死会话2", "interrupted", AXON_DEEPSEEK)]
+    STATE.messages = {"ses_stall2": [msg_user("做不完的活")]}
+    d2 = fresh_dir()
+    cfg2 = make_cfg(d2)
+    cfg2["patrol"]["stall_attempts_max"] = 2
+    p2 = write_cfg(d2, cfg2)
+    run_patrol(p2, ["--resume", "--client", "mock"])
+    STATE.log = []
+    rc2, out2 = run_patrol(p2, ["--resume", "--client", "mock"])
+    check("stall_attempts_max 配置生效（阈值2→第2次跳过）",
+          len(actions(STATE.log, "send_prompt")) == 0 and "[stall]" in out2, out2[-200:])
+
 
 # ============================================================ 15. 并发槽位
 def test_e2e_slot_limit():
