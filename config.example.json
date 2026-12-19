@@ -15,6 +15,11 @@
       "api_version": "v2",
       "enabled": true,
       "concurrency_limit": 4,
+      "model_chain": [
+        "axonhub/deepseek", "axonhub/qwen", "axonhub/glm-5", "axonhub/kimi", "axonhub/MiniMax-M2",
+        "sensenova/sensenova-6.8-flash-lite", "sensenova/sensenova-6.7-flash-lite",
+        "agnes/agnes-2.5-flash", "agnes/agnes-2.0-flash"
+      ],
       "local_db_path": "~/.local/share/opencode/opencode.db",
       "notes": "本机 opencode 实例：巡检走 SQLite，恢复走 HTTP API（若本机为 Rune web 壳且未暴露 API，恢复降级为只读上报）。"
     },
@@ -27,6 +32,7 @@
       "api_version": "v2",
       "enabled": false,
       "concurrency_limit": 4,
+      "model_chain": ["<请填写：该节点可用模型链，如 providerID/modelID>"],
       "notes": "<请填写：节点用途>"
     }
   ],

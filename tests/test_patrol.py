@@ -429,10 +429,10 @@ def test_strategy_resolution():
     p3 = patrol.Patroller(cfg, {"switch_only": True})
     check("--switch-only 覆盖为 switch", p3._strategy("x", {"strategy": "in_place"}) == "switch")
 
-    refs = p._fallback_refs("axonhub", {"fallback_chain": ["qwen", "sensenova/x"]})
+    refs = p._fallback_refs(None, "axonhub", {"fallback_chain": ["qwen", "sensenova/x"]})
     check("回退链裸名补 provider", refs[0] == {"providerID": "axonhub", "id": "qwen"})
     check("回退链完整名保留 provider", refs[1] == {"providerID": "sensenova", "id": "x"})
-    refs2 = p._fallback_refs("axonhub", {})
+    refs2 = p._fallback_refs(None, "axonhub", {})
     check("无 fallback_chain 回退 global_model_chain",
           refs2 and refs2[0]["id"] == "deepseek")
 
@@ -1344,6 +1344,63 @@ def test_workbuddy_patrol():
     check("角色按 workbuddy_stages 过滤（RED）", sent4 == ["ses_wb_red"], sent4)
 
 
+# ============================================================ 25. 节点级模型链与并发
+def test_node_model_chain():
+    section("25. 节点级模型链（覆盖供应商/全局链）与并发限制")
+
+    # A) 优先级：节点链 > 供应商链 > 全局链
+    spec = {"name": "n1", "model_chain": ["x/a", "y/b"], "concurrency_limit": 7}
+    cfg = patrol.Config({"nodes": [spec], "global_model_chain": ["g/d"],
+                         "vendor_rules": {"x": {"fallback_chain": ["z/c"]}}})
+    node = patrol.Node(spec, cfg)
+    check("Node 读取 model_chain/concurrency_limit",
+          node.model_chain == ["x/a", "y/b"] and node.concurrency_limit == 7)
+    p = patrol.Patroller(cfg, {})
+    refs = p._fallback_refs(node, "x", cfg.vendor_rule("x"))
+    check("节点链优先于供应商链与全局链",
+          [patrol.model_key(r) for r in refs] == ["x/a", "y/b"], [patrol.model_key(r) for r in refs])
+    spec2 = {"name": "n2"}
+    node2 = patrol.Node(spec2, cfg)
+    refs2 = p._fallback_refs(node2, "x", cfg.vendor_rule("x"))
+    check("无节点链 → 用供应商链", [patrol.model_key(r) for r in refs2] == ["z/c"], refs2)
+    cfg.global_model_chain = ["g/d"]
+    refs3 = p._fallback_refs(node2, "x", {})
+    check("无节点链且无供应商链 → 用全局链", [patrol.model_key(r) for r in refs3] == ["g/d"], refs3)
+
+    # B) 端到端：节点链换链（供应商链配成不同的模型以证明覆盖生效）
+    STATE.reset()
+    _setup_429()
+    d = fresh_dir()
+    c = make_cfg(d)
+    c["nodes"][0]["model_chain"] = ["axonhub/qwen"]
+    c["vendor_rules"]["axonhub"]["fallback_chain"] = ["axonhub/kimi"]
+    cfgp = write_cfg(d, c)
+    run_patrol(cfgp, ["--resume", "--switch-only", "--client", "mock"])
+    creates = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
+    check("端到端：节点链生效（落到 qwen 而非供应商链 kimi）",
+          bool(creates) and creates[0]["model"].get("modelID") == "qwen", creates)
+
+    # C) 节点链中的不可用模型被 available_models 过滤
+    STATE.reset()
+    _setup_429()
+    d2 = fresh_dir()
+    c2 = make_cfg(d2)
+    c2["nodes"][0]["model_chain"] = ["axonhub/not-available", "axonhub/qwen"]
+    cfgp2 = write_cfg(d2, c2)
+    run_patrol(cfgp2, ["--resume", "--switch-only", "--client", "mock"])
+    creates2 = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
+    check("节点链中不可用模型被跳过，选下一档",
+          bool(creates2) and creates2[0]["model"].get("modelID") == "qwen", creates2)
+
+    # D) --check-config 展示每节点并发与模型链
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        patrol.main(["--config", cfgp, "--check-config"])
+    out = buf.getvalue()
+    check("check-config 展示节点并发与模型链",
+          "并发=10" in out and "axonhub/qwen" in out, out[:400])
+
+
 # ============================================================ main
 def main():
     global PORT, TMP
@@ -1374,6 +1431,7 @@ def main():
     test_init_and_automation()
     test_workbuddy_discovery()
     test_workbuddy_patrol()
+    test_node_model_chain()
 
     srv.shutdown()
     print("\n" + "=" * 56)

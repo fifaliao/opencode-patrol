@@ -565,6 +565,7 @@ class Node:
         self.scope = spec.get("scope") or ("local" if spec.get("local_db_path") else "remote")
         self.notes = spec.get("notes") or ""
         self.concurrency_limit = int(spec.get("concurrency_limit") or 4)
+        self.model_chain = spec.get("model_chain") or spec.get("fallback_chain") or []
         self.directory = spec.get("default_directory") or ""
         self._db = None
         self._db_error = ""
@@ -939,9 +940,13 @@ class Patroller:
         in_place_first = rule.get("in_place_first", self.cfg.default_retry_in_place)
         return "in_place_then_switch" if in_place_first else "switch"
 
-    def _fallback_refs(self, provider, rule):
-        """解析回退链为 Model.Ref 列表（裸模型名视为同 provider）。"""
-        raw = rule.get("fallback_chain")
+    def _fallback_refs(self, node, provider, rule):
+        """解析回退链为 Model.Ref 列表（裸模型名视为同 provider）。
+
+        优先级：节点级 `model_chain`（机器级配置真源） > 供应商 `fallback_chain`
+        > 全局 `global_model_chain`。节点链为空时才回退到后两者。
+        """
+        raw = (node.model_chain if node else None) or rule.get("fallback_chain")
         if not raw:
             raw = self.cfg.global_model_chain or []
         refs = []
@@ -976,7 +981,7 @@ class Patroller:
 
     def _next_fallback_model(self, node, provider, rule, now):
         """按回退链取下一个非冷却模型；整链全冷却返回 (None, earliest_until)。"""
-        refs = self._fallback_refs(provider, rule)
+        refs = self._fallback_refs(node, provider, rule)
         available = node.available_models()  # 空集=按全可用
         for ref in refs:
             cooled, _u, _r = is_model_cooled(self.cooldowns, ref, now, node=node.name)
@@ -1514,6 +1519,8 @@ def check_config(cfg, opts):
         if not insp:
             ok = False
         print("  %s %s [%s] %s %s" % (status, name, node.scope, " ".join(flags), node.notes))
+        print("     并发=%d | 模型链=%s" % (node.concurrency_limit,
+              " → ".join(node.model_chain) if node.model_chain else "(未配置：用供应商链/全局链)"))
         node.close()
     # 供应商规则摘要
     for prov, r in cfg.vendor_rules.items():
@@ -1592,6 +1599,9 @@ def build_default_config(install_mode, project_dir):
     """生成初始化配置骨架（本地节点自动探测 + 双角色 + automation 默认）。"""
     db = _detect_local_db()
     port, _pw = _detect_local_port()
+    example = _read_json(os.path.join(_HERE, os.pardir, "config.example.json"), {})
+    example_nodes = (example or {}).get("nodes") or []
+    default_chain = (example_nodes[0].get("model_chain") or []) if example_nodes else []
     if db:
         nodes = [{
             "name": "local", "scope": "local", "enabled": True,
@@ -1599,6 +1609,7 @@ def build_default_config(install_mode, project_dir):
             "username": "opencode",
             "password": "${OPENCODE_SERVER_PASSWORD}" if port else "",
             "api_version": "v2", "concurrency_limit": 4, "local_db_path": db,
+            "model_chain": list(default_chain),
             "notes": "本机 opencode（巡检走 SQLite；如需自动恢复请暴露 opencode serve HTTP API）",
         }]
     else:
@@ -1607,10 +1618,10 @@ def build_default_config(install_mode, project_dir):
             "base_url": "http://127.0.0.1:<端口>",
             "username": "opencode", "password": "${OPENCODE_SERVER_PASSWORD}",
             "api_version": "v2", "concurrency_limit": 4,
+            "model_chain": list(default_chain),
             "local_db_path": "~/.local/share/opencode/opencode.db",
             "notes": "<请填写：本机 opencode 节点>",
         }]
-    example = _read_json(os.path.join(_HERE, os.pardir, "config.example.json"), {})
     vendor_rules = (example or {}).get("vendor_rules") or {}
     return {
         "version": 1,

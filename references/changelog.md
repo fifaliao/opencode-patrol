@@ -1,5 +1,13 @@
 # Changelog — opencode-patrol
 
+## 1.2.2 — 2026-12-19（节点级模型链）
+
+- 机器级配置（共用）现在以**节点**为真源：`nodes[].concurrency_limit`（并发恢复上限）+ `nodes[].model_chain`（该节点换链顺序）。
+- 回退链优先级改为 **节点 `model_chain` > 供应商 `vendor_rules[provider].fallback_chain` > 全局 `global_model_chain`**；节点链条目支持 `providerID/modelID` 与裸 `modelID`，仍按节点 `available_models()` 过滤并按冷却跳过。
+- `--check-config` 打印每节点并发数与模型链；`--init` / `config.example.json` 生成并登记节点 `model_chain`。
+- 测试新增第 25 组（优先级、端到端换链覆盖、不可用模型过滤、自检输出），全量 **210 / 210 通过**。
+- 全局配置保留单文件 `~/.config/opencode-patrol/config.json`（用户确认：machine/config 只是名字，功能够用即可），本次为现有 `local` 节点增量补 `model_chain`，未覆盖原节点/凭证。
+
 ## 1.2.1 — 2026-12-19（Darwin 9 维优化）
 
 - 按 Darwin Skill 2.0 的 9 维 rubric 做单 skill 优化（Phase 0.4 全量普查 → 0.5 测试 prompt → 1 基线 → 2 paired 循环 → 3 报告）。
