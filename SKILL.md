@@ -221,6 +221,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 ```
 
 - `scope.nodes` / `scope.agents` / `scope.directories` / `scope.workbuddy_labels` / `scope.workbuddy_stages`：任一非空即启用该维度过滤（AND）；全空 = 全量。
+- 阶段值是**可配置**的：`config.example.json` 给 dev_lead 配了 `["GREEN","YELLOW","IMPL"]`；若只要求 GREEN/YELLOW，改成 `["GREEN","YELLOW"]` 即可，test_lead 保持 `["RED"]`。两条任务的阶段集合不要重叠。
 - `agents` 大小写不敏感；`directories` 为前缀匹配（会话 `location.directory`）；`workbuddy_labels`/`workbuddy_stages` 匹配会话关联任务的 `label` / `tdd_stage`（需 workbuddy 发现开启）。
 - 自动化任务以 `--patrol --role <role>` 运行，只处理该角色范围内的会话。
 
@@ -262,6 +263,24 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | 会话关联的 workbuddy 任务在飞（`dispatched`/`pending`/`blocked`…） | 正常恢复，续做指令带任务上下文（task_id / tdd_key / 阶段） | 任务仍在推进 |
 | 会话关联的 workbuddy 任务已收口（`done`/`superseded`/`canceled`…） | 跳过（`--force` 可覆盖） | 历史会话，避免噪音 |
 | 运行中 / 近期有活动 / 已完成 / 恢复派生子会话 | 跳过 | 见「防误伤」 |
+
+**一页决策速查**（`--inspect` 分类 → 处置 → 命令）：
+
+```
+近期有活动(<10min)/↻resume:子会话/终态  → 跳过              → python patrol.py --inspect --explain
+outcome=interrupted / 空闲≥15min          → 原地恢复          → python patrol.py --resume --dry-run --explain
+failed + 传输/连接故障                    → 原地恢复          → 同上（演练确认后 --patrol）
+failed + 429/限流                         → 供应商规则        → --no-switch-model / --switch-only 可覆盖
+  写冷却(reset>until_next>seconds>1h) → in_place / switch / in_place_then_switch
+failed + 模型不可用                       → 换链(排除当前)    → 冷却当前模型后 --patrol
+workbuddy 在飞任务会话                    → 正常恢复(带任务上下文) → --patrol --workbuddy
+workbuddy 已收口任务会话                  → 跳过              → 确需处理才 --force
+```
+
+> 纯 429/普通中断会话**不带 workbuddy 元信息**：当角色启用了 `workbuddy_stages`，它们会被两个角色同时排除。覆盖这类会话请另跑一轮不带 `--role`、且关闭任务发现的命令：
+> ```bash
+> python patrol.py --patrol --no-workbuddy --explain
+> ```
 
 ## 429 / 限流恢复协议（按供应商）
 

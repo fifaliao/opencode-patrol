@@ -1,2 +1,3 @@
 timestamp	commit	skill	old_score	new_score	status	dimension	note	eval_mode
 2026-12-19T17:05:32	baseline	opencode-patrol	-	80.4	baseline	-	9维基线；dim8=9（子agent对照 with 9/9/9 vs baseline 4/5/5，full_test）；结构短板 dim4=5/dim7=7/dim3=7；新增发现：角色三维vs五维口径不一致、workbuddy_stages AND 会排除非任务会话	full_test
+2026-12-19T17:12:00	060be3b	opencode-patrol	80.4	3-0 better	keep	paired比较	三judge一致better/clear：补失败表+CHECKPOINT+serve命令+角色口径；估计总分90.0	paired
