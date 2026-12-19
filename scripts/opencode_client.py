@@ -99,6 +99,23 @@ class OpenCodeClient:
                     return self._prefix
             except Exception:
                 continue
+        # 回退探测：部分部署把 web 壳挂在根路径，只在 /api 下暴露会话 API，
+        # 且 /global/health 不存在（404）。此时用只读的 /session 返回 JSON 判定前缀。
+        for prefix in ("", "/api"):
+            try:
+                req = urllib.request.Request(self.base_url + prefix + "/session",
+                                             method="GET", headers=self._auth_header())
+                resp = self._open(req, timeout=self.short_timeout)
+                code = getattr(resp, "status", 200)
+                if code == 200 and self._looks_json(self._read(resp)):
+                    self._prefix = prefix
+                    return self._prefix
+            except OpenCodeError as e:
+                if e.status == 401:  # 可达但需认证 → 该前缀有效
+                    self._prefix = prefix
+                    return self._prefix
+            except Exception:
+                continue
         self._prefix = ""
         return self._prefix
 

@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.2
+version: 1.2.3
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -165,7 +165,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
   "api_version": "v2",
   "enabled": true,
   "concurrency_limit": 4,                // 每节点并发恢复上限
-  "model_chain": ["axonhub/deepseek", "axonhub/qwen", "sensenova/sensenova-6.7-flash-lite"],  // 该节点换链顺序
+  "model_chain": ["opencode/hy4-flash-free", "axonhub/deepseek", "agnes/agnes-3.0-flash", "nvidia/nvidia/nemotron-3-ultra-550b-a55b"],  // 该节点换链顺序
   "local_db_path": "~/.local/share/opencode/opencode.db",  // 可选：本地 SQLite 只读巡检
   "notes": "节点用途"
 }
@@ -174,7 +174,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 - **本地节点**：优先用 `local_db_path`（本机 opencode 的 SQLite）做**零依赖只读巡检**——即使本机是 Rune web 壳、未暴露 HTTP API 也能巡检。**恢复**需要 HTTP API：若 `base_url` 不可达（如 web 壳返回 HTML 而非 JSON），该节点恢复**降级为只读上报**（不会误发指令）。
 - **节点级模型链 `model_chain`**：每个节点自己的换链顺序（条目可为 `providerID/modelID` 或裸 `modelID`）。优先级：**节点 `model_chain` > 供应商 `fallback_chain` > 全局 `global_model_chain`**；不可用的模型会被该节点 `available_models()` 过滤，冷却中的模型跳过。`concurrency_limit` 为该节点并发恢复上限（`--check-config` 会打印两者）。
 - **远程节点**：走 `base_url` 的 HTTP API（`OpenCodeClient`，零第三方依赖）。`enabled:false` 的节点不枚举、不探测。
-- **前缀自适应**：`OpenCodeClient` 自动在根路径与 `/api` 间探测；以「返回体为 JSON」判定有效，避免把 web 壳误判为 API。
+- **前缀自适应**：`OpenCodeClient` 自动在根路径与 `/api` 间探测；以「返回体为 JSON」判定有效，避免把 web 壳误判为 API。若站点根路径是 web 壳 HTML 且 health 端点为 404，会进一步用只读 `/session` 是否返回 JSON 来识别 `/api` 前缀——此时 `base_url` 填站点根地址即可，不必手写 `/api`。
 
 ### 供应商规则 `vendor_rules[providerID]`
 

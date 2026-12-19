@@ -1401,6 +1401,43 @@ def test_node_model_chain():
           "并发=10" in out and "axonhub/qwen" in out, out[:400])
 
 
+# ============================================================ 26. web 壳部署的 /api 前缀识别
+class ShellHandler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, text, ctype="application/json"):
+        b = text.encode("utf-8") if isinstance(text, str) else json.dumps(text).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        p = urlparse(self.path).path
+        if p in ("/global/health", "/session"):
+            return self._send(200, "<!doctype html><html>shell</html>", "text/html")
+        if p == "/api/global/health":
+            return self._send(404, {"error": "not found"})
+        if p == "/api/session":
+            return self._send(200, {"data": []})
+        return self._send(404, {"error": "no route"})
+
+
+def test_web_shell_prefix():
+    section("26. web 壳部署：用 /session 识别 /api 前缀")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ShellHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cc = patrol.OpenCodeClient("http://127.0.0.1:%d" % port,
+                               username="opencode", password="x", short_timeout=2)
+    check("根路径健康/session 为 HTML 时探测到 /api 前缀",
+          cc._detect_prefix() == "/api", cc._prefix)
+    check("列会话命中 /api/session", cc.list_sessions(limit=5) == {"data": []})
+    srv.shutdown()
+
+
 # ============================================================ main
 def main():
     global PORT, TMP
@@ -1432,6 +1469,7 @@ def main():
     test_workbuddy_discovery()
     test_workbuddy_patrol()
     test_node_model_chain()
+    test_web_shell_prefix()
 
     srv.shutdown()
     print("\n" + "=" * 56)

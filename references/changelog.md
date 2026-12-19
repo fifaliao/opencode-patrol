@@ -1,5 +1,11 @@
 # Changelog — opencode-patrol
 
+## 1.2.3 — 2026-12-19（6 节点机器配置 + web 壳 /api 探测）
+
+- 机器级 `~/.config/opencode-patrol/config.json` 配置为 6 个节点：`local`(6 并发，带 `/auth/connect/<token>` 地址) / `iwntrue`(6) / `etotem`(4) / `189`(4) / `248`(4) / `204`(4)；每节点共用回退链 `opencode/hy4-flash-free → axonhub/deepseek → agnes/agnes-3.0-flash → nvidia/nvidia/nemotron-3-ultra-550b-a55b`（由真实 DB 模型 ID 对齐）。
+- `OpenCodeClient._detect_prefix` 增强：根路径 health 为 web 壳 HTML、`/api/global/health` 为 404 时，用只读 `/session` 返回 JSON 判定 `/api` 前缀——`base_url` 可直接填用户给的站点根地址，5 个远端节点自检均变为 `http-api=可用`。
+- 测试新增第 26 组（web 壳 `/api` 前缀识别），全量 **212 / 212 通过**；`config.example.json` 与 SKILL.md 的模型链示例对齐为 4 条公共回退链。
+
 ## 1.2.2 — 2026-12-19（节点级模型链）
 
 - 机器级配置（共用）现在以**节点**为真源：`nodes[].concurrency_limit`（并发恢复上限）+ `nodes[].model_chain`（该节点换链顺序）。
