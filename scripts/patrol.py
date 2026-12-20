@@ -206,11 +206,16 @@ def model_provider(m):
 
 
 def model_to_wire(m):
-    """转成 opencode create_session model 信封 {providerID, modelID}。"""
+    """转成 opencode create_session model 信封 {providerID, id}。
+
+    服务端建会话 API 期望 model 对象的键为 id（与模型目录返回的
+    {"providerID","id"} 一致）；旧实现误用 modelID 键，导致 429 换链
+    派生会话时 400 "Missing key at [model][id]"。
+    """
     r = model_ref_from_str(m)
     if not r:
         return None
-    return {"providerID": r.get("providerID") or "", "modelID": r.get("id") or ""}
+    return {"providerID": r.get("providerID") or "", "id": r.get("id") or ""}
 
 
 # ============================================================ 时钟 / reset 解析
@@ -281,6 +286,47 @@ def parse_reset_at(err_text, now):
     if ts > now + 48 * 3600.0:
         ts = now + 48 * 3600.0
     return ts
+
+
+def parse_rate_limit_window(err_text, now):
+    """检测「短窗口限流」错误并返回重试时刻（Unix 秒）。
+
+    与「日额度耗尽（reset 到次日，需长冷却）」不同，这类错误给出明确的
+    短重试窗口，如：
+      · 中文：'每 5 分钟可请求 1 次，请于 23:48:19 后重试'
+      · 英文：'retry after 300 seconds' / 'try again in 5 minutes'
+    返回 (retry_ts, reason)；识别不出短窗口返回 (None, None)。
+
+    注意：某些报错同时含'今日额度已用完'与'每 N 分钟…请于…后重试'——
+    这类是「额度耗尽降级为节流」而非硬停，应按短窗口处理（原地重试当前
+    模型），避免被供应商 cooldown_until_next 误冷却到次日。
+    """
+    et = str(err_text or "")
+    # 1) 中文显式重试时刻：'请于 HH:MM:SS 后重试'
+    m = re.search(r"请于\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*后重试", et)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        s = int(m.group(3)) if m.group(3) else 0
+        lt = time.localtime(now)
+        base = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, mi, s, 0, 0, -1))
+        if base <= now:
+            base += 24 * 3600
+        if base - now <= 2 * 3600:  # 只认 ≤2h 的短窗口
+            return base, "限速-请于%02d:%02d后重试" % (h, mi)
+    # 2) 中文窗口：'每 N 分钟可请求 1 次'
+    m = re.search(r"每\s*(\d+)\s*分钟", et)
+    if m:
+        mins = int(m.group(1))
+        return now + (mins + 1) * 60, "限速-每%d分钟1次" % mins
+    # 3) 英文：'retry after N seconds' / 'try again in N minutes'
+    m = re.search(r"(?:retry\s+after|try\s+again\s+in)\s+(\d+)\s*(seconds?|minutes?|secs?|mins?|s|m)\b", et, re.I)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower()
+        delta = n * 60 if (unit.startswith("min") or unit == "m") else n
+        if delta <= 2 * 3600:
+            return now + delta, "限速-retry after %d%s" % (n, unit)
+    return None, None
 
 
 # ============================================================ 冷却账本
@@ -966,15 +1012,22 @@ class Patroller:
         if reset_ts is not None:
             until = reset_ts
             reason = "reset@%s" % _fmt_ts(until)
-        elif rule.get("cooldown_until_next"):
-            until = parse_clock_next(rule["cooldown_until_next"], now) or (now + _RATE_LIMIT_FALLBACK_SECONDS)
-            reason = "供应商规则(%s→%s)" % (provider or "default", rule["cooldown_until_next"])
-        elif rule.get("cooldown_seconds"):
-            until = now + float(rule["cooldown_seconds"])
-            reason = "供应商规则(%s %ds)" % (provider or "default", int(float(rule["cooldown_seconds"])))
         else:
-            until = now + _RATE_LIMIT_FALLBACK_SECONDS
-            reason = "内置兜底(429/限流,1h)"
+            # 短窗口限流优先：如 deepseek「每 5 分钟 1 次，请于 HH:MM:SS 后重试」
+            # 应只冷却到重试时刻（分钟级），而非供应商 cooldown_until_next（如 08:00）。
+            win_ts, win_reason = parse_rate_limit_window(err_text or "", now)
+            if win_ts is not None:
+                until = win_ts
+                reason = win_reason
+            elif rule.get("cooldown_until_next"):
+                until = parse_clock_next(rule["cooldown_until_next"], now) or (now + _RATE_LIMIT_FALLBACK_SECONDS)
+                reason = "供应商规则(%s→%s)" % (provider or "default", rule["cooldown_until_next"])
+            elif rule.get("cooldown_seconds"):
+                until = now + float(rule["cooldown_seconds"])
+                reason = "供应商规则(%s %ds)" % (provider or "default", int(float(rule["cooldown_seconds"])))
+            else:
+                until = now + _RATE_LIMIT_FALLBACK_SECONDS
+                reason = "内置兜底(429/限流,1h)"
         cd = node_block(self.cooldowns, node.name)
         write_cooldown(cd, model_key(m_ref), until, reason, now)
         return until
@@ -1209,6 +1262,13 @@ class Patroller:
                     self._save_cd()
                     print("  [429] %s「%s」模型 %s 冷却至 %s（%s）"
                           % (node.name, title, model_key(m_ref), _fmt_ts(until), rule.get("name") or provider or "-"))
+
+                # 短窗口限流（如 deepseek「每 5 分钟 1 次，请于 HH:MM:SS 后重试」）：
+                # 不换链，原地重试同一模型；除非供应商显式 strategy: switch。
+                win_ts, win_reason = parse_rate_limit_window(err_text or "", now)
+                if win_ts is not None and strategy != "switch":
+                    self._resume_in_place(node, s, "限流-短窗口原地重试(%s): " % win_reason + err_text[:80])
+                    return
 
                 # 决定策略：原地重试当前模型 或 换回退链
                 jkey = "%s|%s" % (node.name, sid)
