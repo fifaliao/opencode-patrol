@@ -107,6 +107,48 @@ def _is_placeholder(v):
     return ("<请填写" in s) or ("<your" in s) or s.endswith("/PORT") or s == "PORT"
 
 
+# 节点 HTTP 超时（秒）。可按节点收紧（`nodes[].http_timeout` / `nodes[].short_timeout`）。
+# 默认比客户端原始的 60s/12s 更紧：单个慢节点/挂掉的节点最多只能拖住巡检十几秒，
+# 不会把一个每 10 分钟一次的自动化任务拖到超时（实测 etotem 302→https 断连时每请求可挂 ~60s）。
+HTTP_TIMEOUT_DEFAULT = 15
+HTTP_SHORT_TIMEOUT_DEFAULT = 6
+
+
+def _http_timeout(spec):
+    """节点级单次请求超时（秒）。"""
+    try:
+        v = int((spec or {}).get("http_timeout") or HTTP_TIMEOUT_DEFAULT)
+        return v if v > 0 else HTTP_TIMEOUT_DEFAULT
+    except Exception:
+        return HTTP_TIMEOUT_DEFAULT
+
+
+def _http_short_timeout(spec):
+    """节点级健康检查 / 前缀探测超时（秒）。"""
+    try:
+        v = int((spec or {}).get("short_timeout") or HTTP_SHORT_TIMEOUT_DEFAULT)
+        return v if v > 0 else HTTP_SHORT_TIMEOUT_DEFAULT
+    except Exception:
+        return HTTP_SHORT_TIMEOUT_DEFAULT
+
+
+def _per_node_budget_secs(patrol_cfg, n_nodes, budget):
+    """每节点时间份额（秒）：整轮预算 ÷ 启用节点数（下限 30s），
+    可被 patrol.per_node_budget_secs 显式覆盖。防止会话巨多的节点独占整轮预算、
+    把其它节点饿死到下一轮。"""
+    try:
+        v = float((patrol_cfg or {}).get("per_node_budget_secs") or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    try:
+        b = float(budget)
+    except Exception:
+        b = 300.0
+    return max(30.0, b / max(1, int(n_nodes or 1)))
+
+
 def now_ms():
     return int(time.time() * 1000)
 
@@ -645,6 +687,8 @@ class Node:
                 password=_expand_env(spec.get("password") or ""),
                 api_version=spec.get("api_version") or "v2",
                 default_directory=self.directory,
+                timeout=_http_timeout(spec),
+                short_timeout=_http_short_timeout(spec),
             )
 
     # ---- 连接状态 ----
@@ -670,7 +714,7 @@ class Node:
         return (self._db is not None) or self.api_available()
 
     # ---- 会话读取（巡检） ----
-    def list_sessions(self, limit=1000, since_ms=0):
+    def list_sessions(self, limit=1000, since_ms=0, deadline=None):
         if self._db is not None:
             return self._db.list_sessions(limit=limit, since_ms=since_ms)
         if self.api_available():
@@ -681,6 +725,8 @@ class Node:
             offset = 0
             page = min(max(limit, 1), 200)
             while True:
+                if deadline is not None and time.time() > deadline:
+                    break
                 try:
                     data = cc.list_sessions(limit=page, offset=offset)
                 except Exception:
@@ -962,6 +1008,7 @@ class Patroller:
             "failed": 0, "degraded": 0,
         }
         self.p = cfg.patrol
+        self.deadline = None            # 整轮（枚举+恢复）时间预算截止点，run() 内设置
 
     # ---------- 冷却账本 ----------
     def _save_cd(self):
@@ -1307,6 +1354,10 @@ class Patroller:
         now = time.time()
         budget = float(self.p.get("resume_budget_secs", 300))
         started = time.time()
+        # 单轮预算是**整轮**（枚举 + 恢复）的总时间上限，不是每节点各一份：
+        # 每节点各计一次会放大成「节点数 × 预算」，把每 10 分钟一次的自动化任务拖到超时。
+        deadline = started + budget
+        self.deadline = deadline
         role_name = self.opts.get("role") or ""
         role = self.cfg.role_spec(role_name) if role_name else {}
         if role_name:
@@ -1317,15 +1368,25 @@ class Patroller:
         since_ms = int(since_hours * 3600 * 1000) if since_hours and since_hours > 0 else 0
         limit_per_node = int(self.opts.get("limit") or self.p.get("session_enum_limit", 1000))
 
+        # 每节点时间份额：避免某个会话巨多的节点独占整轮预算、把其它节点饿死到下一轮。
+        # 缺省 = 整轮预算 / 启用节点数（下限 30s）；可用 patrol.per_node_budget_secs 覆盖。
+        nodes = self.enabled_nodes()
+        per_node = _per_node_budget_secs(self.p, len(nodes), budget)
+
         # 恢复：每节点处理
-        for node in self.enabled_nodes():
+        for node in nodes:
+            if time.time() > deadline:
+                print("[budget] 已达单轮时间预算 %ds，停止本轮恢复（其余节点下轮再处理）" % int(budget))
+                break
+            node_start = time.time()
             if not node.has_inspection():
                 print("[skip] 节点 %s 不可用（HTTP API 不可达%s）"
                       % (node.name, "，本地 DB: " + node._db_error if node._db_error else ""))
                 continue
             try:
                 sessions = node.list_sessions(limit=limit_per_node,
-                                              since_ms=(now_ms() - since_ms) if since_ms else 0)
+                                              since_ms=(now_ms() - since_ms) if since_ms else 0,
+                                              deadline=deadline)
             except Exception as e:
                 print("[skip] 节点 %s 枚举失败: %s" % (node.name, str(e)[:100]))
                 continue
@@ -1361,8 +1422,11 @@ class Patroller:
                         print("  [skip] %s「%s」workbuddy 任务已收口（%s），跳过"
                               % (node.name, (s.get("title") or "")[:30], wb.get("status") or "?"))
                     continue
-                if time.time() - started > budget:
-                    print("[budget] 达单轮预算 %ds，停止本节点剩余恢复" % int(budget))
+                if time.time() > deadline:
+                    break
+                if time.time() - node_start > per_node:
+                    print("[budget] 节点 %s 已达本节点分配 %ds，转下一节点（剩余会话下轮继续）"
+                          % (node.name, int(per_node)))
                     break
                 self.stats["sessions"] += 1
                 try:
@@ -1405,6 +1469,8 @@ def inspect_sessions(cfg, opts):
     since_hours = opts.get("since_hours") if opts.get("since_hours") is not None else cfg.patrol.get("since_hours", 0)
     since_ms = int(since_hours * 3600 * 1000) if since_hours and since_hours > 0 else 0
     limit = int(opts.get("limit") or cfg.patrol.get("session_enum_limit", 1000))
+    # 只读巡检同样受整轮时间预算约束，避免某个慢节点把巡检拖到自动化任务超时。
+    inspect_deadline = now + float(cfg.patrol.get("inspect_budget_secs") or cfg.patrol.get("resume_budget_secs", 300))
 
     result = {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "nodes": {}}
     wb_enabled = _workbuddy_enabled(cfg, opts)
@@ -1425,7 +1491,8 @@ def inspect_sessions(cfg, opts):
             }
             continue
         try:
-            sessions = node.list_sessions(limit=limit, since_ms=(now_ms() - since_ms) if since_ms else 0)
+            sessions = node.list_sessions(limit=limit, since_ms=(now_ms() - since_ms) if since_ms else 0,
+                                          deadline=inspect_deadline)
         except Exception as e:
             result["nodes"][node.name] = {"reachable": False, "error": str(e)[:160]}
             node.close()
@@ -1715,6 +1782,7 @@ def build_default_config(install_mode, project_dir):
         "nodes": nodes,
         "patrol": {"min_idle_minutes": 15, "recent_hours": 12.0, "since_hours": 0,
                    "session_enum_limit": 1000, "resume_budget_secs": 300,
+                   "per_node_budget_secs": 0,
                    "recent_window_min": 10, "stall_attempts_max": 3},
         "roles": dict(DEFAULT_ROLES),
         "vendor_rules": vendor_rules,

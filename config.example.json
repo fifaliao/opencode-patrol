@@ -15,6 +15,8 @@
       "api_version": "v2",
       "enabled": true,
       "concurrency_limit": 4,
+      "http_timeout": 15,
+      "short_timeout": 6,
       "model_chain": [
         "opencode/hy4-flash-free", "axonhub/deepseek",
         "agnes/agnes-3.0-flash", "nvidia/nvidia/nemotron-3-ultra-550b-a55b"
@@ -41,6 +43,7 @@
     "since_hours": 0,
     "session_enum_limit": 1000,
     "resume_budget_secs": 300,
+    "per_node_budget_secs": 0,
     "resume_ignore_concurrency": true,
     "stall_attempts_max": 3,
     "in_place_retry_after_cooldown": false

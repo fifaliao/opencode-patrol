@@ -1438,6 +1438,51 @@ def test_web_shell_prefix():
     srv.shutdown()
 
 
+# ============================================================ 27. 整轮预算 + 节点时间份额（防自动化超时）
+def test_run_budget_global():
+    section("27. 整轮预算 + 节点时间份额（防自动化任务超时）")
+    # 每节点时间份额：整轮预算 ÷ 启用节点数（下限 30s），可被 patrol.per_node_budget_secs 覆盖
+    check("每节点份额 = 整轮预算 ÷ 节点数",
+          patrol._per_node_budget_secs({"resume_budget_secs": 300}, 6, 300) == 50.0,
+          patrol._per_node_budget_secs({"resume_budget_secs": 300}, 6, 300))
+    check("每节点份额下限 30s",
+          patrol._per_node_budget_secs({"resume_budget_secs": 30}, 6, 30) == 30.0)
+    check("单节点独占整轮预算",
+          patrol._per_node_budget_secs({"resume_budget_secs": 300}, 1, 300) == 300.0)
+    check("per_node_budget_secs 显式覆盖",
+          patrol._per_node_budget_secs({"resume_budget_secs": 300, "per_node_budget_secs": 7},
+                                       6, 300) == 7.0)
+    # 节点级 HTTP 超时可按节点收紧（缺省 15s/6s，替代客户端原来的 60s/12s）
+    check("节点 http_timeout 缺省收紧到 15s", patrol._http_timeout({"base_url": "x"}) == 15)
+    check("节点 short_timeout 缺省收紧到 6s", patrol._http_short_timeout({}) == 6)
+    check("节点可覆盖 http_timeout", patrol._http_timeout({"http_timeout": 5}) == 5)
+    # 会话枚举遵守整轮 deadline：已过期即停，不再分页
+    cfg = make_cfg(fresh_dir())
+    node = patrol.Node(cfg["nodes"][0], cfg)
+    check("节点 API 可用", node.api_available())
+    check("deadline 已过 → list_sessions 立即返回空（不分页）",
+          node.list_sessions(limit=100, deadline=0) == [])
+
+    # 整轮预算极小时 --patrol 必须快速返回、不挂起、不发指令
+    # （回归：预算曾被每节点各计一次，节点数 × 预算可把自动化任务拖到超时）
+    STATE.reset()
+    STATE.sessions = [mk("ses_b%d" % i, "预算 %d" % i, "failed", AXON_DEEPSEEK)
+                      for i in range(20)]
+    STATE.messages = {"ses_b%d" % i: [msg_user("继续 %d" % i),
+                                      msg_err("rate-limit", "429 rate limited")]
+                      for i in range(20)}
+    d = fresh_dir()
+    cfgp = write_cfg(d, make_cfg(d, patrol={"resume_budget_secs": 0.001,
+                                           "per_node_budget_secs": 0.001}))
+    t0 = time.time()
+    rc, out = run_patrol(cfgp, ["--patrol", "--dry-run"])
+    dt = time.time() - t0
+    check("极小预算下 --patrol 快速返回（不挂起）", rc == 0 and dt < 5.0,
+          "rc=%s dt=%.2fs" % (rc, dt))
+    check("极小预算下不发出恢复指令（到点即停）",
+          len(actions(STATE.log, "send_prompt")) == 0, actions(STATE.log, "send_prompt"))
+
+
 # ============================================================ main
 def main():
     global PORT, TMP
@@ -1470,6 +1515,7 @@ def main():
     test_workbuddy_patrol()
     test_node_model_chain()
     test_web_shell_prefix()
+    test_run_budget_global()
 
     srv.shutdown()
     print("\n" + "=" * 56)

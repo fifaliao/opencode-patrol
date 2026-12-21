@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.3
+version: 1.2.4
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -165,6 +165,8 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
   "api_version": "v2",
   "enabled": true,
   "concurrency_limit": 4,                // 每节点并发恢复上限
+  "http_timeout": 15,                    // 可选：单次 HTTP 请求超时（秒），缺省 15
+  "short_timeout": 6,                    // 可选：健康/前缀探测超时（秒），缺省 6
   "model_chain": ["opencode/hy4-flash-free", "axonhub/deepseek", "agnes/agnes-3.0-flash", "nvidia/nvidia/nemotron-3-ultra-550b-a55b"],  // 该节点换链顺序
   "local_db_path": "~/.local/share/opencode/opencode.db",  // 可选：本地 SQLite 只读巡检
   "notes": "节点用途"
@@ -206,7 +208,9 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `recent_hours` | 12 | 只处理最近 N 小时有活动的会话（`0`=不限） |
 | `since_hours` | 0 | CLI `--since-hours` 缺省值 |
 | `session_enum_limit` | 1000 | 每节点枚举会话数上限（服务端单页硬上限 200，自动分页） |
-| `resume_budget_secs` | 300 | 单轮恢复时间预算 |
+| `resume_budget_secs` | 300 | **整轮**时间预算（枚举 + workbuddy 发现 + 恢复，跨节点累计，**不是每节点各一份**）；到点即停止本轮，保证一轮能在自动化任务的 `timeout` 内结束 |
+| `per_node_budget_secs` | 0 | 每节点时间份额；缺省（0）= 整轮预算 ÷ 启用节点数（下限 30s）。防某个会话巨多的节点独占整轮预算、饿死其它节点 |
+| `inspect_budget_secs` | 0 | `--inspect` 的整轮预算；缺省（0）沿用 `resume_budget_secs` |
 | `recent_window_min` | 10 | 近窗保护：近期有活动的会话一律不碰 |
 
 ### 角色 `roles`
@@ -234,6 +238,8 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 ```
 
 `--print-automation` 按 `roles` 生成任务、按 `schedule` 生成 cron；`--schedule` 可临时覆盖。
+
+> **超时与预算**：自动化任务的 `timeout`（`--print-automation` 默认 `10 minutes`）必须**大于** `patrol.resume_budget_secs`（默认 300s）+ 每节点探测开销，否则任务会在预算内仍被超时杀掉。整轮预算由脚本内部强制——到点即停，绝不拖过自动化 `timeout`；节点过多时由 `per_node_budget_secs` 保证每个节点每轮都分到时间（不会让单节点饿死其它节点）。
 
 ### workbuddy 任务发现 `workbuddy`
 

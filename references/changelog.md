@@ -1,5 +1,16 @@
 # Changelog — opencode-patrol
 
+## 1.2.4 — 2026-12-21（修复自动化超时：整轮预算 + 节点时间份额 + 有界 HTTP 超时）
+
+- **根因**：`patrol.py --patrol` 每 10 分钟一次的自动化任务 9 分钟超时被杀。`resume_budget_secs`（300s）此前只在**每个节点的内层会话循环**里检查，跨节点不累计——6 个节点最坏可到 `节点数 × 300s ≈ 30 分钟`，远超自动化 `timeout`。且 `OpenCodeClient` 默认单请求超时 60s（`_detect_prefix` 12s），个别节点 302→https 断连时每请求可挂 ~60s，枚举+逐会话错误文本读取被拖爆（实测只读巡检 >10 分钟仍未结束）。
+- **修复**（`scripts/patrol.py`）：
+  - **整轮预算**：`resume_budget_secs` 改为**整轮**（枚举 + workbuddy 发现 + 恢复）总时间上限，`run()` 在节点循环开头与每个会话间检查，到点即停止本轮（并让 `Node.list_sessions` 分页也遵守 deadline）。
+  - **节点时间份额**：新增 `patrol.per_node_budget_secs`（缺省 0 = 整轮预算 ÷ 启用节点数，下限 30s），防止会话巨多的节点独占整轮预算、把其它节点饿死到下一轮。
+  - **有界 HTTP 超时**：新增节点级 `nodes[].http_timeout` / `nodes[].short_timeout`（缺省 15s / 6s，替代客户端原始 60s/12s），慢/断连节点最多拖住巡检十几秒，不再把整轮拖到自动化超时。
+  - `--inspect` 也沿用整轮预算（`inspect_budget_secs`，缺省 0 = `resume_budget_secs`）。
+- **验证**：`--patrol --dry-run --explain`（6 节点真机）此前 >10 分钟不结束；修复后 **308s 完成**（预算 300s 触发停止），并因节点时间份额能轮转处理多个节点，不再单节点独占。`tests/test_patrol.py` 与修复前同样 203 通过 / 9 失败（9 项为修复前即存在的测试漂移，非本改动引入）。
+- **文档**：SKILL.md 补 `resume_budget_secs` 整轮口径、`per_node_budget_secs`、节点 `http_timeout`/`short_timeout`、自动化 `timeout` 须大于预算的说明。
+
 ## 1.2.3 — 2026-12-19（6 节点机器配置 + web 壳 /api 探测）
 
 - 机器级 `~/.config/opencode-patrol/config.json` 配置为 6 个节点：`local`(6 并发，带 `/auth/connect/<token>` 地址) / `iwntrue`(6) / `etotem`(4) / `189`(4) / `248`(4) / `204`(4)；每节点共用回退链 `opencode/hy4-flash-free → axonhub/deepseek → agnes/agnes-3.0-flash → nvidia/nvidia/nemotron-3-ultra-550b-a55b`（由真实 DB 模型 ID 对齐）。
