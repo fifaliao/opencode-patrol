@@ -1,0 +1,33 @@
+# AGENTS.md — opencode-patrol
+
+`opencode-patrol` is an **OpenCode skill**, not an application: it patrols local/remote opencode sessions and auto-resumes interrupted tasks. The installed copy is a **junction** to this repo (`~/.config/opencode/skills/opencode-patrol` → here), so edits take effect immediately — no rebuild/sync step.
+
+Start with `SKILL.md` (the skill manifest + authoritative user guide). `references/recovery-protocol.md` has the recovery/429 rules; `references/changelog.md` is the evolution log.
+
+## Layout
+
+- `scripts/patrol.py` — main entrypoint (zero third-party deps, stdlib only).
+- `scripts/opencode_client.py` — zero-dep HTTP client; `scripts/local_db.py` — read-only SQLite backend; `scripts/workbuddy.py` — workbuddy ledger discovery (read-only).
+- `tests/test_patrol.py` — full offline suite with a built-in mock opencode HTTP server + temp SQLite.
+
+## Commands
+
+- **Run all tests**: `python tests/test_patrol.py` from the repo root (exit code 0 = all pass). The suite boots its own mock server in `main()` and uses hand-rolled `check()` — run it this way, **not** via `pytest`.
+- **Read-only patrol**: `python scripts/patrol.py --inspect [--json]`
+- **Resume dry-run** (read-only): `python scripts/patrol.py --resume --dry-run --explain --client local --limit 40`
+- **Real resume**: `python scripts/patrol.py --patrol` — **sends real resume prompts**; needs explicit confirmation.
+- **Self-check**: `python scripts/patrol.py --check-config`; automation spec: `python scripts/patrol.py --print-automation`.
+
+## Non-obvious constraints
+
+- **Real config + credentials live OUTSIDE the repo**: `~/.config/opencode-patrol/config.json` (gitignored). `config.example.json` is the in-repo template and `patrol.build_default_config()` generates the real one — keep example, defaults, and SKILL.md docs in sync when adding a knob.
+- **Live nodes are real** (local + 5 remote). Only `--patrol` / `--resume` send prompts; `--inspect` and `--resume --dry-run` are read-only. Never run a real resume casually.
+- **`patrol.resume_budget_secs` (default 300s) is a WHOLE-round budget** across all nodes (enumeration + recovery), enforced globally; `patrol.per_node_budget_secs` divides it per node (default = budget ÷ node count, floor 30s). Do **not** revert to a per-node budget — that let one node's session volume stall a whole round and caused a 9-minute automation timeout.
+- **Node HTTP timeouts are bounded**: `nodes[].http_timeout` / `nodes[].short_timeout` (defaults 15s/6s). Keep them tight; the old 60s default let one dead/redirecting node eat ~60s per request and stall a whole round.
+- **Version + changelog bump in lockstep**: when behavior changes, bump `SKILL.md` front-matter `version` **and** add a top entry to `references/changelog.md`.
+
+## Known state / gotchas
+
+- Test suite is currently **214 pass / 9 fail**. The 9 failures are **pre-existing test drift** — assertions still expect `modelID` keys after `model_to_wire` switched to `id` (commit `9e35af4`), plus a few related model-chain/`available_models` cases. They are not regressions from normal edits; verify before "fixing" them.
+- **Windows GBK console**: printing non-ASCII to a redirected stream raises `UnicodeEncodeError`. Set `$env:PYTHONIOENCODING='utf-8'` (or `python -u` + UTF-8 file redirect) when capturing output.
+- **Git "dubious ownership"**: this repo's `.git` is owned by `Administrators`; a normal user gets `fatal: detected dubious ownership`. Fix once: `git config --global --add safe.directory E:/wbspace/skills/opencode-patrol`.
