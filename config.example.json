@@ -41,6 +41,7 @@
     "since_hours": 0,
     "session_enum_limit": 1000,
     "resume_budget_secs": 300,
+    "resume_ignore_concurrency": true,
     "stall_attempts_max": 3,
     "in_place_retry_after_cooldown": false
   },

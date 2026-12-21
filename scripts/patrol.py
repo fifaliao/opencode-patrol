@@ -1337,10 +1337,15 @@ class Patroller:
                              wb_info.get("open_tasks", 0)))
             api_ok = node.api_available()
             running = sum(1 for s in sessions if occupies_slot(s, now_ms()))
-            free = max(0, node.concurrency_limit - running)
+            real_free = max(0, node.concurrency_limit - running)
+            # 恢复默认不受并发配置限制：只要有需要恢复的会话就恢复。
+            # 可用 patrol.resume_ignore_concurrency=false 恢复「按并发位节流」旧行为。
+            ignore_cc = bool(self.p.get("resume_ignore_concurrency", True))
+            free = float("inf") if ignore_cc else real_free
             if self.opts.get("explain"):
-                print("[scn] %s 会话 %d 条，运行 %d/%d（余 %d 位），API=%s"
-                      % (node.name, len(sessions), running, node.concurrency_limit, free,
+                print("[scn] %s 会话 %d 条，运行 %d/%d（余 %d 位%s），API=%s"
+                      % (node.name, len(sessions), running, node.concurrency_limit, real_free,
+                         "，恢复不限并发" if ignore_cc else "",
                          "可用" if api_ok else "不可用(仅巡检)"))
             for s in sessions:
                 if role_name and not role_scope_match(role, s, node.name):
