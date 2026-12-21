@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.4
+version: 1.2.5
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -264,7 +264,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 |---|---|---|
 | `outcome=interrupted` | **原地恢复**：同会话重发续做指令 | 中断 = 可续做 |
 | 半途停下（非终态 + 空闲 ≥ `min_idle_minutes`） | **原地恢复** | 未终结且长时间无进展 |
-| `failed` + 传输层/连接层故障（`provider.transport`/`provider.error`/`provider.unknown` + 超时/连接词） | **原地恢复** | 网络抖动，非配额问题 |
+| `failed` + 传输层/连接层故障（`provider.transport`/`provider.error`/`provider.unknown` + 超时/连接词） | **原地恢复**；同一会话连续 `transport_stall_attempts_max` 次仍超时 → **换回退链模型** | 网络抖动，非配额问题；原地恢复不换模型，坏模型会一直原地卡死 |
 | `failed` + 429/限流/日限额（`provider.free-limit`/`rate-limit`/`quota`/`429`） | **按供应商规则**：当前模型原地恢复 或 换回退链 | 见下节 |
 | `failed` + 模型不可用（`provider.no-route`/退役/地域限制） | **换回退链**（先冷却当前模型，排除链首） | 模型侧不可恢复 |
 | `failed` + 无法识别的错误 | 原地恢复（带卡死守卫） | best-effort |
@@ -307,6 +307,7 @@ workbuddy 已收口任务会话             → 跳过              → 确需�
 - **槽位**：并发恢复上限 `concurrency_limit`，只统计**真正运行的非终态会话**；近期终态由近窗保护单独跳过，不占位（否则僵尸失败会话会占满并发位）。
 - **防重复派生**：恢复日志 `recovery_journal.json` 记录「父会话→子会话」；已派生的父会话跳过，派生出的子会话标题带 `↻resume:` 前缀、再次枚举时跳过（防无限嵌套）。`--force` 可忽略日志。
 - **原地恢复卡死守卫**：连续 `stall_attempts_max` 次原地恢复消息数无增长 → 判疑似卡死，跳过并转人工。
+- **传输超时换链守卫**：同一会话（同一模型）**原地恢复后仍传输超时**、累计达 `transport_stall_attempts_max`（默认 3）次 → 不再原地重试（原地恢复不换模型，会一直卡死在坏模型上），改**换回退链模型**派生子会话恢复。计数在 `recovery_journal.json` 的 `inplace` 条目 `transport_attempts` 字段跨轮累计，换链后由「防重复派生」接管。
 - **只读默认**：`--inspect`、`--resume --dry-run` 不写盘、不发指令。
 - **禁止破坏性操作**：本技能只通过 opencode API 发续做指令，**不触碰 git 工作树、不 `git clean -x/-X`、不 `rm -rf`、不直接改 opencode DB**。
 

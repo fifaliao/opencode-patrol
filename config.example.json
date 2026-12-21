@@ -46,6 +46,7 @@
     "per_node_budget_secs": 0,
     "resume_ignore_concurrency": true,
     "stall_attempts_max": 3,
+    "transport_stall_attempts_max": 3,
     "in_place_retry_after_cooldown": false
   },
   "vendor_rules": {

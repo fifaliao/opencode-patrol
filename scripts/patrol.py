@@ -65,6 +65,7 @@ DEFAULT_ROLES = {
 
 _RATE_LIMIT_FALLBACK_SECONDS = 3600.0
 _RESUME_INPLACE_MAX_STALL = 3
+_TRANSPORT_INPLACE_MAX = 3  # 传输超时原地恢复连续失败上限，超过则换回退链模型
 _RECENT_WINDOW_MIN = 10  # 终态 + 近 10 分钟有活动 → 保守判定仍在执行
 RESUME_CHILD_PREFIX = "↻resume:"
 
@@ -1131,7 +1132,8 @@ class Patroller:
                              "msgs": cur_msgs if cur_msgs is not None else int(prev.get("msgs", 0) or 0),
                              "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                              "title": title, "node": node.name, "reason": reason[:120], "stalled": True,
-                             "role": self.opts.get("role") or ""}
+                             "role": self.opts.get("role") or "",
+                             "transport_attempts": int((prev or {}).get("transport_attempts", 0) or 0)}
             self.journal["inplace"] = inplace
             self._save_journal()
             print("  [stall] %s「%s」连续 %d 次原地恢复消息数无增长，疑似卡死，跳过并转人工"
@@ -1149,6 +1151,7 @@ class Patroller:
                 "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "title": title, "node": node.name, "reason": reason[:120],
                 "role": self.opts.get("role") or "",
+                "transport_attempts": int((prev or {}).get("transport_attempts", 0) or 0),
             }
             self.journal["inplace"] = inplace
             self._save_journal()
@@ -1285,9 +1288,33 @@ class Patroller:
             m_ref = model_ref_from_str(s.get("model")) if s.get("model") else None
             provider = model_provider(m_ref)
 
-            # 2a) 传输层/连接层故障 → 原地恢复
+            # 2a) 传输层/连接层故障 → 原地恢复；同一会话同模型连续传输超时超过阈值后，
+            #     不再原地重试（原地恢复不换模型，会话会一直卡在坏模型上），改换回退链。
             if is_transport_timeout_text(err_text):
-                self._resume_in_place(node, s, "传输层故障(可原地续做): " + err_text[:80])
+                rule = self._rule_for(provider)
+                jkey = "%s|%s" % (node.name, sid)
+                inplace = self.journal.get("inplace") or {}
+                prev = inplace.get(jkey) or {}
+                fails = int(prev.get("transport_attempts", 0) or 0)
+                max_fails = int(self.p.get("transport_stall_attempts_max", _TRANSPORT_INPLACE_MAX))
+                if max_fails > 0 and fails >= max_fails:
+                    print("  [transport] %s「%s」连续 %d 次原地恢复仍传输超时，换回退链模型（不再原地重试同一模型）"
+                          % (node.name, title, fails))
+                    # 排除当前失败模型，避免回退链又选到同一个坏模型（同「模型不可用」处置）
+                    if m_ref is not None:
+                        cd = node_block(self.cooldowns, node.name)
+                        write_cooldown(cd, model_key(m_ref), now + _RATE_LIMIT_FALLBACK_SECONDS,
+                                       "传输超时连续失败(排除)", now)
+                        self._save_cd()
+                    self._switch_model(node, s, m_ref, err_text, rule, provider, now)
+                    return
+                # 本次原地重试之前先累计一次跨轮计数（原地恢复成功后计数保留，下次仍超时再增）
+                # dry-run 只读，不写盘
+                if not self.opts.get("dry_run"):
+                    inplace[jkey] = dict(prev, transport_attempts=fails + 1)
+                    self.journal["inplace"] = inplace
+                    self._save_journal()
+                self._resume_in_place(node, s, "传输层故障(可原地续做，已原地重试 %d 次): " % fails + err_text[:60])
                 return
 
             # 2b) 模型侧失败（429/限流/日限额/模型不可用）→ 按供应商规则处置
@@ -1783,7 +1810,8 @@ def build_default_config(install_mode, project_dir):
         "patrol": {"min_idle_minutes": 15, "recent_hours": 12.0, "since_hours": 0,
                    "session_enum_limit": 1000, "resume_budget_secs": 300,
                    "per_node_budget_secs": 0,
-                   "recent_window_min": 10, "stall_attempts_max": 3},
+                   "recent_window_min": 10, "stall_attempts_max": 3,
+                   "transport_stall_attempts_max": 3},
         "roles": dict(DEFAULT_ROLES),
         "vendor_rules": vendor_rules,
         "global_model_chain": ["deepseek", "qwen", "glm-5"],

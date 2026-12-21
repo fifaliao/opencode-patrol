@@ -486,6 +486,49 @@ def test_e2e_basic_recovery():
           any(x["sid"] == "ses_ec" for x in actions(STATE.log, "send_prompt")))
 
 
+def test_e2e_transport_escalate():
+    section("8b. 传输超时连续失败 → 自动换链（不再原地卡死）")
+    STATE.reset()
+    STATE.sessions = [mk("ses_to", "传输超时", "failed", AXON_DEEPSEEK)]
+    STATE.messages = {"ses_to": [msg_user("做 C"),
+                                 msg_err("provider.transport", "Timed out waiting for response data")]}
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfg["patrol"]["transport_stall_attempts_max"] = 2   # 比 stall_attempts_max(3) 先触发，专测本分支
+    p = write_cfg(d, cfg)
+
+    # 第 1、2 次：原地重试（不换链）
+    for i in (1, 2):
+        STATE.log = []
+        run_patrol(p, ["--resume", "--explain", "--client", "mock"])
+        check("传输超时第%d次仍原地恢复" % i,
+              len(actions(STATE.log, "send_prompt")) == 1, actions(STATE.log, "send_prompt"))
+    check("前2次均不换链派生", len(actions(STATE.log, "create_session")) == 0,
+          actions(STATE.log, "create_session"))
+
+    # 第 3 次：达阈值 → 换回退链（排除当前 deepseek → qwen）
+    STATE.log = []
+    rc, out = run_patrol(p, ["--resume", "--explain", "--client", "mock"])
+    creates = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_to"]
+    check("第3次达阈值→换链派生", bool(creates), creates)
+    if creates:
+        cm = creates[0]["model"] or {}
+        check("换链落到下一档 axonhub/qwen（排除 deepseek）",
+              cm.get("providerID") == "axonhub" and cm.get("id") == "qwen", cm)
+    check("换链输出 [transport]", "[transport]" in out, out[-300:])
+    # 已给当前失败模型写冷却（排除，防再次选中）
+    cd = read_json(os.path.join(d, "cd.json"))
+    blk = (cd.get("_nodes") or {}).get("mock") or {}
+    check("已给 axonhub/deepseek 写冷却", "axonhub/deepseek" in blk, list(blk.keys()))
+
+    # 第 4 次：父会话已派生 → 防重复派生，不新建子会话
+    STATE.log = []
+    run_patrol(p, ["--resume", "--explain", "--client", "mock"])
+    check("已派生后不再新建子会话",
+          len([x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_to"]) == 0,
+          actions(STATE.log, "create_session"))
+
+
 # ============================================================ 9. 端到端：429 策略
 def _setup_429(sid="ses_429", err_type="provider.free-limit",
                err_msg="You've used today's free messages. They will reset at 12:00 AM",
@@ -1497,6 +1540,7 @@ def main():
     test_config_helpers()
     test_strategy_resolution()
     test_e2e_basic_recovery()
+    test_e2e_transport_escalate()
     test_e2e_429_strategies()
     test_e2e_cooldown_rules()
     test_e2e_fallback_chain()

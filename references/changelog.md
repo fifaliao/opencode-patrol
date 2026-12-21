@@ -1,5 +1,12 @@
 # Changelog — opencode-patrol
 
+## 1.2.5 — 2026-12-22（传输超时原地恢复连续失败自动换链）
+
+- **根因**：`failed` + 传输层超时（`provider.transport: Timed out waiting for response headers`）的会话一直走**原地恢复**（同会话重发续做指令），而原地恢复**不换模型**——会话绑定在坏模型（如 `agnes/agnes-3.0-flash`）上，每轮重发、每次同因超时，形成无限循环（实测 25/25 次全超时、跨约 8 小时）。原「卡死守卫」（`stall_attempts_max`）只认**消息数无增长**，而每次失败都会新增错误消息，故从不触发。
+- **修复**（`scripts/patrol.py`）：新增 `patrol.transport_stall_attempts_max`（默认 3）。同一会话（同模型）**原地恢复后仍传输超时**、累计达阈值后，不再原地重试，改走 `_switch_model` **换回退链模型**派生子会话恢复。跨轮计数存 `recovery_journal.json` 的 `inplace` 条目 `transport_attempts` 字段；换链后由既有「防重复派生」接管（父会话不再原地重试）。
+- **配置**：`config.example.json` / `build_default_config()` 增补 `patrol.transport_stall_attempts_max`。
+- **验证**：全量测试仍为 214 通过 / 9 失败（9 项为既有测试漂移，非本改动引入）。
+
 ## 1.2.4 — 2026-12-21（修复自动化超时：整轮预算 + 节点时间份额 + 有界 HTTP 超时）
 
 - **根因**：`patrol.py --patrol` 每 10 分钟一次的自动化任务 9 分钟超时被杀。`resume_budget_secs`（300s）此前只在**每个节点的内层会话循环**里检查，跨节点不累计——6 个节点最坏可到 `节点数 × 300s ≈ 30 分钟`，远超自动化 `timeout`。且 `OpenCodeClient` 默认单请求超时 60s（`_detect_prefix` 12s），个别节点 302→https 断连时每请求可挂 ~60s，枚举+逐会话错误文本读取被拖爆（实测只读巡检 >10 分钟仍未结束）。
