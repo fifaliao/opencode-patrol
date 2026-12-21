@@ -1,5 +1,11 @@
-# 真实配置（含凭证）外置于 ~/.config/opencode-patrol/，不入库
+# 真实配置（含凭证）不入库：
+#   - 共用（shared）：外置于 ~/.config/opencode-patrol/config.json（仓库外，天然不入库）
+#   - 项目级（project）：<项目>/.opencode-patrol/config.json —— 在本仓库内生成时必须忽略
+# 占位符模板 config.example.json 可入库（不含真实凭证，只用 ${ENV} / <请填写>）。
 config.json
+.opencode-patrol/
+model_cooldowns.json
+recovery_journal.json
 *.bak
 *.bak-*
 __pycache__/

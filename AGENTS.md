@@ -20,7 +20,7 @@ Start with `SKILL.md` (the skill manifest + authoritative user guide). `referenc
 
 ## Non-obvious constraints
 
-- **Real config + credentials live OUTSIDE the repo**: `~/.config/opencode-patrol/config.json` (gitignored). `config.example.json` is the in-repo template and `patrol.build_default_config()` generates the real one — keep example, defaults, and SKILL.md docs in sync when adding a knob.
+- **Real config + credentials never go into the repo**: the shared one lives **outside** the repo at `~/.config/opencode-patrol/config.json`, and the project-level one `<project>/.opencode-patrol/config.json` is covered by `.gitignore` (`.opencode-patrol/`, `model_cooldowns.json`, `recovery_journal.json` are all ignored). `config.example.json` is an in-repo template using only `${ENV}` / `<请填写>` placeholders — safe to commit. Never commit a real `config.json`. When adding a config knob, keep `config.example.json`, `patrol.build_default_config()` defaults, and SKILL.md docs in sync.
 - **Live nodes are real** (local + 5 remote). Only `--patrol` / `--resume` send prompts; `--inspect` and `--resume --dry-run` are read-only. Never run a real resume casually.
 - **`patrol.resume_budget_secs` (default 300s) is a WHOLE-round budget** across all nodes (enumeration + recovery), enforced globally; `patrol.per_node_budget_secs` divides it per node (default = budget ÷ node count, floor 30s). Do **not** revert to a per-node budget — that let one node's session volume stall a whole round and caused a 9-minute automation timeout.
 - **Node HTTP timeouts are bounded**: `nodes[].http_timeout` / `nodes[].short_timeout` (defaults 15s/6s). Keep them tight; the old 60s default let one dead/redirecting node eat ~60s per request and stall a whole round.

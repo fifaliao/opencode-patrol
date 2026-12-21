@@ -151,7 +151,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 
 ## 配置（机器级，外置，不入版本库）
 
-真值在 **`~/.config/opencode-patrol/config.json`**（模板见技能目录 `config.example.json`；含凭证，**禁止入库**）。也可用 `--config <path>` 或环境变量 `OPENCODE_PATROL_CONFIG` 指定。
+真值在 **`~/.config/opencode-patrol/config.json`**（模板见技能目录 `config.example.json`；`config.example.json` 只用 `${ENV}` / `<请填写>` 占位符、**不含真实凭证，可入库**）。真正含凭证的是**机器级 `config.json`**（在仓库外，天然不入库）与**项目级 `<项目>/.opencode-patrol/config.json`**（在仓库内生成时已被 `.gitignore` 忽略——`.opencode-patrol/`、`model_cooldowns.json`、`recovery_journal.json` 均不入库）。也可用 `--config <path>` 或环境变量 `OPENCODE_PATROL_CONFIG` 指定。
 
 ### 节点 `nodes[]`
 
@@ -364,7 +364,7 @@ opencode-patrol/
   tests/
     test_patrol.py             # 全量离线测试套件（mock opencode 服务端 + 本地 SQLite）
   .opencode-patrol/            # 项目级安装时生成（install-mode=project）
-    config.json                # 项目自己用的配置（叠加机器级）
+    config.json                # 项目自己用的配置（叠加机器级）——含真实凭证，.gitignore 已忽略，禁止入库
   references/
     recovery-protocol.md       # 恢复协议与 429 供应商规则详解
     changelog.md               # 演进与拍板记录
