@@ -155,6 +155,10 @@ def _task_meta(task, meta, ledger):
         "active": task_is_active(task.get("status")),
         "label": task.get("label") or "",
         "client": task.get("client") or "",
+        # 派发归属：任务被派到了哪个节点实例（tdd-orchestrator 写入账本）
+        "dispatch_instance": task.get("dispatch_instance") or "",
+        "prev_dispatch_instance": task.get("prev_dispatch_instance") or "",
+        "dispatched_at": task.get("dispatched_at") or task.get("dispatch_at") or "",
         "workdir": task.get("workdir") or "",
         "kind": task.get("kind") or "",
         "session": sid,
@@ -309,4 +313,14 @@ def wb_line(wb_task):
         bits.append("项目 " + str(wb_task.get("project")))
     if wb_task.get("status"):
         bits.append("状态 " + str(wb_task.get("status")))
+    dn = dispatch_node(wb_task)
+    if dn:
+        bits.append("派发节点 " + dn)
     return " · ".join([b for b in bits if b])
+
+
+def dispatch_node(wb_task):
+    """任务派发到的节点实例名（`dispatch_instance`，缺省回退 `client`）。"""
+    if not wb_task:
+        return ""
+    return str(wb_task.get("dispatch_instance") or wb_task.get("client") or "")

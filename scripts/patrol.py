@@ -1083,7 +1083,8 @@ class Patroller:
             inplace[jkey] = {"attempts": int(prev.get("attempts", 0) or 0) + 1,
                              "msgs": cur_msgs if cur_msgs is not None else int(prev.get("msgs", 0) or 0),
                              "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                             "title": title, "node": node.name, "reason": reason[:120], "stalled": True}
+                             "title": title, "node": node.name, "reason": reason[:120], "stalled": True,
+                             "role": self.opts.get("role") or ""}
             self.journal["inplace"] = inplace
             self._save_journal()
             print("  [stall] %s「%s」连续 %d 次原地恢复消息数无增长，疑似卡死，跳过并转人工"
@@ -1100,6 +1101,7 @@ class Patroller:
                 "msgs": cur_msgs if cur_msgs is not None else (int(prev.get("msgs", -1)) if prev else -1),
                 "last_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "title": title, "node": node.name, "reason": reason[:120],
+                "role": self.opts.get("role") or "",
             }
             self.journal["inplace"] = inplace
             self._save_journal()
@@ -1185,6 +1187,7 @@ class Patroller:
                 "to_model": model_key(next_ref),
                 "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "title": title, "node": node.name,
+                "role": self.opts.get("role") or "",
             }
             self.journal["sessions"] = sessions_j
             children = self.journal.get("children") or {}
@@ -1375,6 +1378,12 @@ class Patroller:
         return self.stats
 
 
+def _short_node(instance):
+    """把派发实例名（pub-iwintrue / mes-local-45278 / lan-189）压成节点短名。"""
+    s = str(instance or "")
+    return s.rsplit("-", 1)[-1] if s else ""
+
+
 def _extract_session_id(info):
     if isinstance(info, str):
         return ""
@@ -1460,7 +1469,9 @@ def inspect_sessions(cfg, opts):
                 "reason": reason,
                 "workbuddy": ({"task_id": wt.get("task_id"), "tdd_key": wt.get("tdd_key"),
                                "tdd_stage": wt.get("tdd_stage"), "status": wt.get("status"),
-                               "project": wt.get("project")} if wt else None),
+                               "project": wt.get("project"),
+                               "dispatch_node": workbuddy.dispatch_node(wt),
+                               "dispatched_at": wt.get("dispatched_at") or ""} if wt else None),
             })
         wb_by_node[node.name] = {"linked": wb_linked, "open_linked": wb_pending}
         result["nodes"][node.name] = {
@@ -1486,7 +1497,10 @@ def inspect_sessions(cfg, opts):
         unresolved = [
             {"task_id": t.get("task_id"), "tdd_key": t.get("tdd_key"),
              "tdd_stage": t.get("tdd_stage"), "status": t.get("status"),
-             "session": t.get("session"), "project": t.get("project")}
+             "session": t.get("session"), "project": t.get("project"),
+             "dispatch_node": workbuddy.dispatch_node(t),
+             "prev_dispatch_node": t.get("prev_dispatch_instance") or "",
+             "dispatched_at": t.get("dispatched_at") or ""}
             for t in gi.unresolved_tasks(set(all_session_ids))
         ]
     result["workbuddy"] = {
@@ -1525,7 +1539,9 @@ def inspect_sessions(cfg, opts):
                 wb = d.get("workbuddy") or {}
                 wb_tag = ""
                 if wb:
-                    wb_tag = " [wb:%s]%s" % (wb.get("task_id") or "?", wb.get("tdd_stage") or "")
+                    dn = _short_node(wb.get("dispatch_node"))
+                    wb_tag = " [wb:%s]%s%s" % (wb.get("task_id") or "?", wb.get("tdd_stage") or "",
+                                               (" 派发→" + dn) if dn else "")
                 print("   - [%s] %s「%s」model=%s %s%s"
                       % (d["kind"], d.get("id", ""), d["title"], d.get("model") or "?", d["reason"], wb_tag))
 
@@ -1545,9 +1561,11 @@ def inspect_sessions(cfg, opts):
             print("   ⚠ %d 个在飞任务的会话未在巡检范围内（可能被 --limit 截断或属其它节点）："
                   % len(un))
             for t in un[:8]:
-                print("     - %s（%s · %s，会话 %s）"
+                dn = _short_node(t.get("dispatch_node"))
+                print("     - %s（%s · %s，会话 %s%s）"
                       % (t.get("task_id") or "?", t.get("tdd_key") or "?",
-                         t.get("tdd_stage") or "?", t.get("session") or "?"))
+                         t.get("tdd_stage") or "?", t.get("session") or "?",
+                         ("，派发节点 " + dn) if dn else ""))
         if opts.get("workbuddy_only"):
             print("   （--workbuddy：仅展示 workbuddy 关联会话）")
     return 0
@@ -1893,8 +1911,9 @@ def main(argv=None):
         if args.dry_run:
             print("═══ 恢复演练（dry-run，只读）═══")
         st = p.run()
-        print("── 结果: 巡检 %d | 原地恢复 %d | 换链恢复 %d | 降级 %d | 跳过 %d | 失败 %d ──"
-              % (st["sessions"], st["resumed"], st["switched"], st["degraded"], st["skipped"], st["failed"]))
+        print("── 结果%s: 巡检 %d | 原地恢复 %d | 换链恢复 %d | 降级 %d | 跳过 %d | 失败 %d ──"
+              % (("[%s]" % args.role) if args.role else "",
+                 st["sessions"], st["resumed"], st["switched"], st["degraded"], st["skipped"], st["failed"]))
         return 0
 
     ap.print_help()
