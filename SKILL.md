@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.2.7
+version: 1.2.8
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -140,10 +140,11 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 
 ## 斜杠命令（快速操作）
 
-`commands/` 下提供 5 条 OpenCode 自定义命令（源在此仓库；安装到 `~/.config/opencode/commands/` 即生效，保存后自动重载、无需重启）：
+`commands/` 下提供 6 条 OpenCode 自定义命令（源在此仓库；安装到 `~/.config/opencode/commands/` 即生效，保存后自动重载、无需重启）：
 
 | 命令 | 作用 | 底层 |
 |---|---|---|
+| `/tdd-init` | 生成默认配置（机器级共用或项目级），不覆盖已有 | `--init` (+`--install-mode project --project`) |
 | `/tdd-inspect` | 只读巡检，按节点分类汇报 + 需关注的会话 | `--inspect --explain` |
 | `/tdd-dry-run` | 恢复演练：将恢复谁 / 为什么 / 怎么恢复（只读） | `--resume --dry-run --explain` |
 | `/tdd-resume` | **真实恢复**：先演练→`question` 确认→执行 | `--patrol --explain` |

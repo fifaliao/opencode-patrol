@@ -1,5 +1,9 @@
 # Changelog — opencode-tdd
 
+## 1.2.8 — 2026-12-23（新增斜杠命令 /tdd-init）
+
+- **新增 `/tdd-init`**：生成默认配置（机器级共用 `--init`，或项目级 `--init --install-mode project --project <目录>`）；默认**不覆盖**已有配置，需 `--force` 才覆盖。文件 `commands/tdd-init.md`，已重装到 `~/.config/opencode/commands/`；SKILL.md 斜杠命令表新增一行（`commands/` 现 6 条）。
+
 ## 1.2.7 — 2026-12-23（更名 opencode-patrol → opencode-tdd + 斜杠命令 /tdd-*）
 
 - **更名**：技能 id 与显示名 `opencode-patrol` → `opencode-tdd`（skill id 由目录名决定，故把 junction `~/.config/opencode/skills/opencode-patrol` 改名为 `.../opencode-tdd`，仍指向本仓库）。
