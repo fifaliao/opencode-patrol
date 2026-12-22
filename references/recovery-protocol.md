@@ -34,7 +34,7 @@ opencode 会话状态由三处信息综合判定（`patrol.py#classify_session` 
 
 ## 二、冷却账本
 
-`~/.config/opencode-patrol/model_cooldowns.json`：
+`~/.config/opencode-tdd/model_cooldowns.json`：
 
 ```json
 {

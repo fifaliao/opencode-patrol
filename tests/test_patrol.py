@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-test_patrol.py — opencode-patrol 全量离线测试套件（零第三方依赖）。
+test_patrol.py — opencode-tdd 全量离线测试套件（零第三方依赖）。
 
 覆盖：
   单元：错误分类 / 模型引用 / 时钟与 reset 解析 / 冷却账本 / 会话分类
@@ -1120,8 +1120,8 @@ def test_init_and_automation():
     d = fresh_dir()
     with contextlib.redirect_stdout(io.StringIO()):
         rc = patrol.main(["--init", "--install-mode", "project", "--project", d])
-    cfg_path = os.path.join(d, ".opencode-patrol", "config.json")
-    check("--init 项目级生成 .opencode-patrol/config.json", rc == 0 and os.path.exists(cfg_path))
+    cfg_path = os.path.join(d, ".opencode-tdd", "config.json")
+    check("--init 项目级生成 .opencode-tdd/config.json", rc == 0 and os.path.exists(cfg_path))
     gen = read_json(cfg_path)
     check("生成配置标注 install_mode=project", gen.get("install_mode") == "project")
     check("生成配置含双角色（研发/测试负责人）",

@@ -1,4 +1,14 @@
-# Changelog — opencode-patrol
+# Changelog — opencode-tdd
+
+## 1.2.7 — 2026-12-23（更名 opencode-patrol → opencode-tdd + 斜杠命令 /tdd-*）
+
+- **更名**：技能 id 与显示名 `opencode-patrol` → `opencode-tdd`（skill id 由目录名决定，故把 junction `~/.config/opencode/skills/opencode-patrol` 改名为 `.../opencode-tdd`，仍指向本仓库）。
+- **配置目录**：机器级配置 `~/.config/opencode-patrol/` → `~/.config/opencode-tdd/`（移动真实 `config.json` + `model_cooldowns.json` + `recovery_journal.json`，先备份到临时目录；`config.json` 内 `cooldowns_file`/`journal_file` 同步改新路径）。项目级配置目录 `.opencode-patrol/` → `.opencode-tdd/`（`PROJECT_CONFIG_DIRNAME` + `.gitignore`）。
+- **环境变量**：`OPENCODE_PATROL_CONFIG` → `OPENCODE_TDD_CONFIG`。
+- **自动化任务名**：`--print-automation` 生成的 `opencode-patrol:dev_lead|test_lead` → `opencode-tdd:dev_lead|test_lead`。已有巡检 automation（旧路径，每 10 分钟）已**暂停**并新建指向新路径的任务（`aut_29e9ba60…`），巡检不中断。
+- **斜杠命令**：`/patrol-inspect|dry-run|resume|check|automation` → `/tdd-*`（文件 `commands/patrol-*.md` → `commands/tdd-*.md`，内容路径同步到新 junction；已重装到 `~/.config/opencode/commands/`）。
+- **保持不变（用户拍板）**：仓库目录 `E:\wbspace\skills\opencode-patrol`（会话 CWD，改名会破坏会话）、脚本名 `scripts/patrol.py`、CLI 旗标 `--patrol`/`--resume`、配置键 `patrol.*`（内部实现，避免配置迁移）。
+- **验证**：`--check-config` 走新 config home（6 节点全可达）；`--print-automation` 输出新路径；`/tdd-inspect` 路径可解析；全量测试 **226 通过 / 9 失败**（9 项为既有测试漂移，非本改动引入）。
 
 ## 1.2.6 — 2026-12-22（子会话已完成 → 父会话不再恢复）
 
@@ -9,6 +19,7 @@
   - 跳过在 `classify_session` **之前**判定，故即使父会话近期有活动也不恢复。
 - **口径**：`DONE_CHILD_OUTCOMES = ("succeeded", "completed")`；`canceled` 不算「活干完了」。已知取舍：若父会话在子会话完成后**另起新阶段**失败，本规则也会判 done——按用户拍板「子会话成功即父会话 done」接受此口径。
 - **验证**：`tests/test_patrol.py` 新增第 18b 组（LocalDB 直查 + mock 远端集成），全量 **226 通过 / 9 失败**（9 项为既有测试漂移，非本改动引入）。真机 `--resume --dry-run --explain --client local`：`[scn] local 有 92 个父会话任务已由其派生子会话完成，本轮不恢复`。
+- **斜杠命令**（新增，`commands/*.md`）：5 条 OpenCode 自定义命令 `/patrol-inspect`、`/patrol-dry-run`、`/patrol-resume`、`/patrol-check`、`/patrol-automation`，覆盖只读巡检、恢复演练、真实恢复（内置确认闸门）、配置自检、自动化任务创建；安装到 `~/.config/opencode/commands/` 即生效。
 
 ## 1.2.5 — 2026-12-22（传输超时原地恢复连续失败自动换链）
 

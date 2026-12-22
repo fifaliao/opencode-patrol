@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """workbuddy 任务账本发现与 opencode 会话关联（零依赖，只读）。
 
-【定位】opencode-patrol 的巡检对象除了 opencode 节点上的会话，还包括
+【定位】opencode-tdd 的巡检对象除了 opencode 节点上的会话，还包括
 **workbuddy 任务账本**（tdd-orchestrator 系列的 `<项目>/.workbuddy/tasks.json`）。
 账本里每条任务带 `session`（opencode 会话 id）——据此把任务与 opencode 会话关联，
 从而在巡检/恢复时知道「这个中断的会话属于哪个任务（tdd_key / 阶段 / 项目）」。

@@ -1,6 +1,6 @@
-# AGENTS.md — opencode-patrol
+# AGENTS.md — opencode-tdd
 
-`opencode-patrol` is an **OpenCode skill**, not an application: it patrols local/remote opencode sessions and auto-resumes interrupted tasks. The installed copy is a **junction** to this repo (`~/.config/opencode/skills/opencode-patrol` → here), so edits take effect immediately — no rebuild/sync step.
+`opencode-tdd` is an **OpenCode skill**, not an application: it patrols local/remote opencode sessions and auto-resumes interrupted tasks. The installed copy is a **junction** to this repo (`~/.config/opencode/skills/opencode-tdd` → here), so edits take effect immediately — no rebuild/sync step.
 
 Start with `SKILL.md` (the skill manifest + authoritative user guide). `references/recovery-protocol.md` has the recovery/429 rules; `references/changelog.md` is the evolution log.
 
@@ -20,7 +20,7 @@ Start with `SKILL.md` (the skill manifest + authoritative user guide). `referenc
 
 ## Non-obvious constraints
 
-- **Real config + credentials never go into the repo**: the shared one lives **outside** the repo at `~/.config/opencode-patrol/config.json`, and the project-level one `<project>/.opencode-patrol/config.json` is covered by `.gitignore` (`.opencode-patrol/`, `model_cooldowns.json`, `recovery_journal.json` are all ignored). `config.example.json` is an in-repo template using only `${ENV}` / `<请填写>` placeholders — safe to commit. Never commit a real `config.json`. When adding a config knob, keep `config.example.json`, `patrol.build_default_config()` defaults, and SKILL.md docs in sync.
+- **Real config + credentials never go into the repo**: the shared one lives **outside** the repo at `~/.config/opencode-tdd/config.json`, and the project-level one `<project>/.opencode-tdd/config.json` is covered by `.gitignore` (`.opencode-tdd/`, `model_cooldowns.json`, `recovery_journal.json` are all ignored). `config.example.json` is an in-repo template using only `${ENV}` / `<请填写>` placeholders — safe to commit. Never commit a real `config.json`. When adding a config knob, keep `config.example.json`, `patrol.build_default_config()` defaults, and SKILL.md docs in sync.
 - **Live nodes are real** (local + 5 remote). Only `--patrol` / `--resume` send prompts; `--inspect` and `--resume --dry-run` are read-only. Never run a real resume casually.
 - **`patrol.resume_budget_secs` (default 300s) is a WHOLE-round budget** across all nodes (enumeration + recovery), enforced globally; `patrol.per_node_budget_secs` divides it per node (default = budget ÷ node count, floor 30s). Do **not** revert to a per-node budget — that let one node's session volume stall a whole round and caused a 9-minute automation timeout.
 - **Node HTTP timeouts are bounded**: `nodes[].http_timeout` / `nodes[].short_timeout` (defaults 15s/6s). Keep them tight; the old 60s default let one dead/redirecting node eat ~60s per request and stall a whole round.

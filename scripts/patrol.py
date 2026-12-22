@@ -50,11 +50,11 @@ from local_db import LocalDB, LocalDBError, TERMINAL_OUTCOMES  # noqa: E402
 import workbuddy  # noqa: E402
 
 # ============================================================ 常量
-CONFIG_HOME = os.path.join(os.path.expanduser("~"), ".config", "opencode-patrol")
+CONFIG_HOME = os.path.join(os.path.expanduser("~"), ".config", "opencode-tdd")
 DEFAULT_CONFIG = os.path.join(CONFIG_HOME, "config.json")
 DEFAULT_COOLDOWNS = os.path.join(CONFIG_HOME, "model_cooldowns.json")
 DEFAULT_JOURNAL = os.path.join(CONFIG_HOME, "recovery_journal.json")
-PROJECT_CONFIG_DIRNAME = ".opencode-patrol"
+PROJECT_CONFIG_DIRNAME = ".opencode-tdd"
 DEFAULT_AUTOMATION_SCHEDULE = "0 */2 * * *"  # 每 2 小时整点（cron）
 DEFAULT_ROLES = {
     "dev_lead": {"name": "研发负责人", "owner_id": "local",
@@ -606,11 +606,11 @@ def project_config_path(project_dir):
 def load_config(path=None, project_dir=None):
     """加载配置。
 
-    path 缺省 → 机器级(共用) ~/.config/opencode-patrol/config.json。
-    project_dir 给定 → 叠加 <project>/.opencode-patrol/config.json（项目自己用，
+    path 缺省 → 机器级(共用) ~/.config/opencode-tdd/config.json。
+    project_dir 给定 → 叠加 <project>/.opencode-tdd/config.json（项目自己用，
                        覆盖机器级；nodes 按 name 合并）。二者皆缺 → 报错并引导 --init。
     """
-    machine_path = _expand(path or os.environ.get("OPENCODE_PATROL_CONFIG") or DEFAULT_CONFIG)
+    machine_path = _expand(path or os.environ.get("OPENCODE_TDD_CONFIG") or DEFAULT_CONFIG)
     raw = _read_json(machine_path, None)
     if not isinstance(raw, dict):
         # 项目级优先：若机器级缺失但项目级存在，仍可用
@@ -626,7 +626,7 @@ def load_config(path=None, project_dir=None):
                 "    python patrol.py --init                       # 共用（全局）\n"
                 "    python patrol.py --init --install-mode project --project <项目目录>\n"
                 "  或把 config.example.json 复制到 %s 并填写本机真实值；\n"
-                "  或用 --config <path> / 环境变量 OPENCODE_PATROL_CONFIG 指定。" % (machine_path, DEFAULT_CONFIG)
+                "  或用 --config <path> / 环境变量 OPENCODE_TDD_CONFIG 指定。" % (machine_path, DEFAULT_CONFIG)
             )
     if project_dir:
         pj = _read_json(project_config_path(project_dir), None)
@@ -1702,7 +1702,7 @@ def inspect_sessions(cfg, opts):
 # ============================================================ 配置自检
 def check_config(cfg, opts):
     ok = True
-    print("═══ opencode-patrol 配置自检 ═══")
+    print("═══ opencode-tdd 配置自检 ═══")
     print("配置路径: %s" % getattr(cfg, "_path", "?"))
     print("冷却账本: %s" % cfg.cooldowns_file)
     print("恢复日志: %s" % cfg.journal_file)
@@ -1838,8 +1838,8 @@ def build_default_config(install_mode, project_dir):
         "version": 1,
         "install_mode": install_mode,
         "project_root": _expand(project_dir) if project_dir else "",
-        "cooldowns_file": "~/.config/opencode-patrol/model_cooldowns.json",
-        "journal_file": "~/.config/opencode-patrol/recovery_journal.json",
+        "cooldowns_file": "~/.config/opencode-tdd/model_cooldowns.json",
+        "journal_file": "~/.config/opencode-tdd/recovery_journal.json",
         "nodes": nodes,
         "patrol": {"min_idle_minutes": 15, "recent_hours": 12.0, "since_hours": 0,
                    "session_enum_limit": 1000, "resume_budget_secs": 300,
@@ -1877,7 +1877,7 @@ def cmd_init(opts):
         target = project_config_path(project_dir)
     else:
         target = DEFAULT_CONFIG
-    print("═══ opencode-patrol 初始化（%s）═══"
+    print("═══ opencode-tdd 初始化（%s）═══"
           % ("共用（全局）" if install_mode == "shared" else "项目自己用"))
     if os.path.exists(target) and not force:
         print("配置已存在：%s" % target)
@@ -1928,7 +1928,7 @@ def cmd_print_automation(cfg, opts):
     for rn in role_names:
         role = cfg.role_spec(rn) if cfg else {}
         specs.append({
-            "name": "opencode-patrol:%s（%s）" % (rn, role.get("name") or rn),
+            "name": "opencode-tdd:%s（%s）" % (rn, role.get("name") or rn),
             "trigger": {"type": "cron", "cron": schedule},
             "action": {"type": "shell", "command": _automation_command(rn, project_dir)},
             "timeout": "10 minutes",
@@ -1983,7 +1983,7 @@ def main(argv=None):
     g.add_argument("--init", action="store_true", help="首次初始化：生成本机配置（共用或项目级）")
     g.add_argument("--print-automation", action="store_true", help="生成 automation 任务规格（每角色一条 cron）")
     g.add_argument("--roles", action="store_true", help="查看角色（研发负责人 / 测试负责人）与范围")
-    ap.add_argument("--config", default="", help="配置文件路径（默认 ~/.config/opencode-patrol/config.json）")
+    ap.add_argument("--config", default="", help="配置文件路径（默认 ~/.config/opencode-tdd/config.json）")
     ap.add_argument("--project", default="", help="项目目录（项目级安装/叠加项目配置）")
     ap.add_argument("--install-mode", choices=["shared", "project"], default="shared",
                     help="安装模式：shared=共用（全局）/ project=项目自己用")

@@ -1,6 +1,6 @@
 ---
-name: opencode-patrol
-version: 1.2.6
+name: opencode-tdd
+version: 1.2.7
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -16,7 +16,7 @@ usageExamples:
   - "查一下当前哪些模型在冷却（--cooldowns）"
 ---
 
-# OpenCode 会话巡检与中断恢复 — opencode-patrol
+# OpenCode 会话巡检与中断恢复 — opencode-tdd
 
 > 演进与拍板记录见 `references/changelog.md`；恢复协议与 429 供应商规则详解见 `references/recovery-protocol.md`。正文只保留当前生效指令。
 
@@ -71,8 +71,8 @@ python patrol.py --patrol --role test_lead      # 按角色范围（可用 workb
 cd <skill>/scripts
 
 # 1) 首次初始化（二选一）
-python patrol.py --init                                          # 共用（全局）：~/.config/opencode-patrol/config.json
-python patrol.py --init --install-mode project --project <项目目录>  # 项目自己用：<项目>/.opencode-patrol/config.json
+python patrol.py --init                                          # 共用（全局）：~/.config/opencode-tdd/config.json
+python patrol.py --init --install-mode project --project <项目目录>  # 项目自己用：<项目>/.opencode-tdd/config.json
 
 # 2) 核对配置与角色范围
 python patrol.py --check-config
@@ -96,7 +96,7 @@ tools.automation.create(spec)   # spec 即上一步 JSON 数组中的一项
 
 ```json
 {
-  "name": "opencode-patrol:dev_lead（研发负责人）",
+  "name": "opencode-tdd:dev_lead（研发负责人）",
   "trigger": {"type": "cron", "cron": "0 */2 * * *"},
   "action": {"type": "shell", "command": "python \"<skill>/scripts/patrol.py\" --patrol --role dev_lead"},
   "timeout": "10 minutes"
@@ -138,12 +138,28 @@ python patrol.py --resume --no-switch-model   # 只用当前模型原地恢复
 python patrol.py --resume --switch-only       # 429 直接换回退链模型
 ```
 
+## 斜杠命令（快速操作）
+
+`commands/` 下提供 5 条 OpenCode 自定义命令（源在此仓库；安装到 `~/.config/opencode/commands/` 即生效，保存后自动重载、无需重启）：
+
+| 命令 | 作用 | 底层 |
+|---|---|---|
+| `/tdd-inspect` | 只读巡检，按节点分类汇报 + 需关注的会话 | `--inspect --explain` |
+| `/tdd-dry-run` | 恢复演练：将恢复谁 / 为什么 / 怎么恢复（只读） | `--resume --dry-run --explain` |
+| `/tdd-resume` | **真实恢复**：先演练→`question` 确认→执行 | `--patrol --explain` |
+| `/tdd-check` | 配置 / 节点 / 角色 / 冷却自检 | `--check-config` + `--roles` + `--cooldowns` |
+| `/tdd-automation` | 生成并创建双角色 automation 定时任务 | `--print-automation` |
+
+命令体支持追加额外参数（`$ARGUMENTS`），例如 `/tdd-inspect --client local --since-hours 24`。安装：把 `commands/*.md` 复制到 `~/.config/opencode/commands/`（全局）或项目 `.opencode/commands/`（项目级）。
+
+> 🔴 `/tdd-resume` 与 `/tdd-automation` 涉及真实动作（发续做指令 / 建定时任务），模板已内置「先演练 + `question` 确认」闸门；未经用户确认不得执行。
+
 ## 配置分层（共用 vs 项目级）
 
 | 模式 | 配置位置 | 适用 |
 |---|---|---|
-| **共用（全局）** `install_mode: shared` | `~/.config/opencode-patrol/config.json` | 一台机器上的全部项目共用同一套节点/供应商规则 |
-| **项目自己用** `install_mode: project` | `<项目>/.opencode-patrol/config.json` | 只服务单个项目（节点、角色范围、供应商规则可按项目定制） |
+| **共用（全局）** `install_mode: shared` | `~/.config/opencode-tdd/config.json` | 一台机器上的全部项目共用同一套节点/供应商规则 |
+| **项目自己用** `install_mode: project` | `<项目>/.opencode-tdd/config.json` | 只服务单个项目（节点、角色范围、供应商规则可按项目定制） |
 
 - 项目级配置**叠加在机器级之上**：同名字段项目覆盖机器级，`nodes` 按 `name` 合并（同名节点字段深合并、新节点追加），`vendor_rules` / `roles` 深合并。
 - 指定项目：`--project <目录>`（会同时读取机器级 + 项目级）。
@@ -151,7 +167,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 
 ## 配置（机器级，外置，不入版本库）
 
-真值在 **`~/.config/opencode-patrol/config.json`**（模板见技能目录 `config.example.json`；`config.example.json` 只用 `${ENV}` / `<请填写>` 占位符、**不含真实凭证，可入库**）。真正含凭证的是**机器级 `config.json`**（在仓库外，天然不入库）与**项目级 `<项目>/.opencode-patrol/config.json`**（在仓库内生成时已被 `.gitignore` 忽略——`.opencode-patrol/`、`model_cooldowns.json`、`recovery_journal.json` 均不入库）。也可用 `--config <path>` 或环境变量 `OPENCODE_PATROL_CONFIG` 指定。
+真值在 **`~/.config/opencode-tdd/config.json`**（模板见技能目录 `config.example.json`；`config.example.json` 只用 `${ENV}` / `<请填写>` 占位符、**不含真实凭证，可入库**）。真正含凭证的是**机器级 `config.json`**（在仓库外，天然不入库）与**项目级 `<项目>/.opencode-tdd/config.json`**（在仓库内生成时已被 `.gitignore` 忽略——`.opencode-tdd/`、`model_cooldowns.json`、`recovery_journal.json` 均不入库）。也可用 `--config <path>` 或环境变量 `OPENCODE_TDD_CONFIG` 指定。
 
 ### 节点 `nodes[]`
 
@@ -354,9 +370,9 @@ workbuddy 已收口任务会话             → 跳过              → 确需�
 ## 目录结构
 
 ```
-opencode-patrol/
+opencode-tdd/
   SKILL.md
-  config.example.json          # 机器级配置模板（复制为 ~/.config/opencode-patrol/config.json）
+  config.example.json          # 机器级配置模板（复制为 ~/.config/opencode-tdd/config.json）
   test-prompts.json            # Darwin 效果评估用测试 prompt（2-3 条）
   scripts/
     patrol.py                  # 主入口（巡检/恢复/自检/冷却）
@@ -365,7 +381,7 @@ opencode-patrol/
     workbuddy.py               # workbuddy 任务账本自动发现与会话关联（零依赖，只读）
   tests/
     test_patrol.py             # 全量离线测试套件（mock opencode 服务端 + 本地 SQLite）
-  .opencode-patrol/            # 项目级安装时生成（install-mode=project）
+  .opencode-tdd/            # 项目级安装时生成（install-mode=project）
     config.json                # 项目自己用的配置（叠加机器级）——含真实凭证，.gitignore 已忽略，禁止入库
   references/
     recovery-protocol.md       # 恢复协议与 429 供应商规则详解
