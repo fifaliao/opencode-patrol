@@ -1,5 +1,15 @@
 # Changelog — opencode-patrol
 
+## 1.2.6 — 2026-12-22（子会话已完成 → 父会话不再恢复）
+
+- **背景**：`ses_e259c30b2ffezV3L2vQKneEAwP`（`failed`，绑定 agnes 传输超时）的实际任务早已由其派生的子会话 `ses_d668a158…`（deepseek）完成（`succeeded`）。patrol 此前仍把它列入恢复候选（靠 journal「已派生」守卫每轮跳过），而若 journal 被重置（`--reset-journal` / `--force`）或该守卫失效，会拿父会话旧模型再撞一次——恢复一个已完成的任务没有意义。
+- **修复**（`scripts/patrol.py` + `scripts/local_db.py`）：父会话若**存在子会话 `succeeded`/`completed`**，则判父会话 `done`，本轮跳过恢复。判定基于**会话树（DB 事实）**而非 journal：
+  - `LocalDB.done_child_parent_ids()` 直查 `session_v2`（`parent_id` + `idle_outcome`），不受 `--force` / `--reset-journal` 影响。
+  - 远端/无 DB 节点回退扫描本次枚举会话（`parent_id` 与 HTTP 的 `parentID` 双键识别，新增 `patrol._parent_id_of`）。
+  - 跳过在 `classify_session` **之前**判定，故即使父会话近期有活动也不恢复。
+- **口径**：`DONE_CHILD_OUTCOMES = ("succeeded", "completed")`；`canceled` 不算「活干完了」。已知取舍：若父会话在子会话完成后**另起新阶段**失败，本规则也会判 done——按用户拍板「子会话成功即父会话 done」接受此口径。
+- **验证**：`tests/test_patrol.py` 新增第 18b 组（LocalDB 直查 + mock 远端集成），全量 **226 通过 / 9 失败**（9 项为既有测试漂移，非本改动引入）。真机 `--resume --dry-run --explain --client local`：`[scn] local 有 92 个父会话任务已由其派生子会话完成，本轮不恢复`。
+
 ## 1.2.5 — 2026-12-22（传输超时原地恢复连续失败自动换链）
 
 - **根因**：`failed` + 传输层超时（`provider.transport: Timed out waiting for response headers`）的会话一直走**原地恢复**（同会话重发续做指令），而原地恢复**不换模型**——会话绑定在坏模型（如 `agnes/agnes-3.0-flash`）上，每轮重发、每次同因超时，形成无限循环（实测 25/25 次全超时、跨约 8 小时）。原「卡死守卫」（`stall_attempts_max`）只认**消息数无增长**，而每次失败都会新增错误消息，故从不触发。

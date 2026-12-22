@@ -68,6 +68,9 @@ _RESUME_INPLACE_MAX_STALL = 3
 _TRANSPORT_INPLACE_MAX = 3  # 传输超时原地恢复连续失败上限，超过则换回退链模型
 _RECENT_WINDOW_MIN = 10  # 终态 + 近 10 分钟有活动 → 保守判定仍在执行
 RESUME_CHILD_PREFIX = "↻resume:"
+# 子会话「完成」终态：父会话任务实际已由其派生子会话做完 → 父会话不再恢复。
+# （subagent 完成/续做派生子成功都算「活干完了」；canceled 不算——未必做完。）
+DONE_CHILD_OUTCOMES = ("succeeded", "completed")
 
 _RATE_LIMIT_NEEDLES = (
     "429", "rate limit", "rate_limit", "ratelimit", "too many requests",
@@ -845,6 +848,15 @@ def _outcome_of(s):
     return str(s.get("outcome") or "").lower()
 
 
+def _parent_id_of(s):
+    """父会话 id：本地 DB 用 parent_id（snake_case），HTTP/mock 用 parentID（camelCase）。"""
+    for k in ("parent_id", "parentID"):
+        v = s.get(k)
+        if v:
+            return v
+    return ""
+
+
 def _time_of(s):
     t = s.get("time") or {}
     return t if isinstance(t, dict) else {}
@@ -1259,9 +1271,19 @@ class Patroller:
         return build_resume_prompt({"title": title}, directory)
 
     # ---------- 处理单个会话 ----------
-    def handle_session(self, node, s, now, free_slots):
+    def handle_session(self, node, s, now, free_slots, done_parents=None):
         sid = s.get("id") or ""
         title = (s.get("title") or "")[:40]
+        done_parents = done_parents or set()
+        # 任务已由其派生子会话完成（子会话 succeeded/completed）→ 父会话判 done。
+        # 该判定基于会话树（DB 事实），不经 journal，故不受 --force / --reset-journal 影响：
+        # 恢复它没有意义（工作已完成），只会拿父会话的旧模型再撞一次。
+        if sid in done_parents:
+            if self.opts.get("explain"):
+                print("  [skip] %s「%s」任务已由其派生子会话完成，跳过恢复"
+                      % (node.name, title))
+            self.stats["skipped"] += 1
+            return
         kind, reason = classify_session(
             s, now * 1000,
             int(self.p.get("min_idle_minutes", 15)) * 60000,
@@ -1427,6 +1449,15 @@ class Patroller:
                              wb_info.get("task_count", 0), wb_info.get("linked_sessions", 0),
                              wb_info.get("open_tasks", 0)))
             api_ok = node.api_available()
+            # 任务已由其派生子会话完成（子会话 succeeded/completed）→ 父会话判 done。
+            # 基于会话树（DB 事实 + 本次枚举），不依赖 journal：不受 --force / --reset-journal 影响。
+            done_parents = set()
+            if node._db is not None:
+                done_parents |= node._db.done_child_parent_ids(DONE_CHILD_OUTCOMES)
+            for s in sessions:
+                cid = _parent_id_of(s)
+                if cid and _outcome_of(s) in DONE_CHILD_OUTCOMES:
+                    done_parents.add(cid)
             running = sum(1 for s in sessions if occupies_slot(s, now_ms()))
             real_free = max(0, node.concurrency_limit - running)
             # 恢复默认不受并发配置限制：只要有需要恢复的会话就恢复。
@@ -1438,6 +1469,9 @@ class Patroller:
                       % (node.name, len(sessions), running, node.concurrency_limit, real_free,
                          "，恢复不限并发" if ignore_cc else "",
                          "可用" if api_ok else "不可用(仅巡检)"))
+                if done_parents:
+                    print("  [scn] %s 有 %d 个父会话任务已由其派生子会话完成，本轮不恢复"
+                          % (node.name, len(done_parents)))
             for s in sessions:
                 if role_name and not role_scope_match(role, s, node.name):
                     continue
@@ -1458,7 +1492,7 @@ class Patroller:
                 self.stats["sessions"] += 1
                 try:
                     before = self.stats["resumed"] + self.stats["switched"]
-                    self.handle_session(node, s, time.time(), free)
+                    self.handle_session(node, s, time.time(), free, done_parents)
                     after = self.stats["resumed"] + self.stats["switched"]
                     if after > before:
                         free -= 1

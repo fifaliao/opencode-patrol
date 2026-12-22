@@ -175,6 +175,27 @@ class LocalDB:
         except Exception:
             return 0
 
+    def done_child_parent_ids(self, done_outcomes=("succeeded", "completed")):
+        """返回「存在已完成子会话」的父会话 id 集合。
+
+        基于会话树（DB 事实）而非 journal：某会话 P 若有一个子会话 C（C.parent_id==P.id）
+        且 C 的 outcome 属于 done_outcomes，则 P 的实际任务已由 C 完成，P 无需恢复。
+        供 patrol 判定「已由其派生子会话完成」——不受 --force / --reset-journal 影响。
+        """
+        try:
+            rows = self._con.execute(
+                "SELECT parent_id, idle_outcome FROM session_v2"
+                " WHERE parent_id IS NOT NULL AND parent_id != ''"
+            ).fetchall()
+        except sqlite3.Error:
+            return set()
+        done = set(done_outcomes)
+        out = set()
+        for parent, idle_outcome in rows:
+            if parent and str(idle_outcome or "").lower() in done:
+                out.add(parent)
+        return out
+
     def health(self):
         return {"reachable": True, "version": "local-sqlite", "db": self.path}
 

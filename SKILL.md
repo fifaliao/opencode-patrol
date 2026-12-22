@@ -1,6 +1,6 @@
 ---
 name: opencode-patrol
-version: 1.2.5
+version: 1.2.6
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -306,6 +306,7 @@ workbuddy 已收口任务会话             → 跳过              → 确需�
 - **近窗保护**：任何**近期有活动**（`recent_window_min`，默认 10 分钟）的会话一律不碰——可能是正在执行、刚恢复、或刚结束（`outcome` 未回写）。**实证**：当前正在运行巡检的会话 `outcome` 可能是陈旧 `failed`，若不加保护会被误判为可恢复而原地重发指令。
 - **槽位**：并发恢复上限 `concurrency_limit`，只统计**真正运行的非终态会话**；近期终态由近窗保护单独跳过，不占位（否则僵尸失败会话会占满并发位）。
 - **防重复派生**：恢复日志 `recovery_journal.json` 记录「父会话→子会话」；已派生的父会话跳过，派生出的子会话标题带 `↻resume:` 前缀、再次枚举时跳过（防无限嵌套）。`--force` 可忽略日志。
+- **子会话已完成 → 父会话不再恢复**：父会话若**存在子会话 `succeeded`/`completed`**（如任务实际已由 subagent / 续做派生子完成），判父会话 `done` 跳过恢复。判定基于**会话树（DB 事实）**，不经 journal，故 `--force` / `--reset-journal` 也**不会**令其重新恢复——恢复一个已完成的任务没有意义，只会拿父会话旧模型再撞一次。
 - **原地恢复卡死守卫**：连续 `stall_attempts_max` 次原地恢复消息数无增长 → 判疑似卡死，跳过并转人工。
 - **传输超时换链守卫**：同一会话（同一模型）**原地恢复后仍传输超时**、累计达 `transport_stall_attempts_max`（默认 3）次 → 不再原地重试（原地恢复不换模型，会一直卡死在坏模型上），改**换回退链模型**派生子会话恢复。计数在 `recovery_journal.json` 的 `inplace` 条目 `transport_attempts` 字段跨轮累计，换链后由「防重复派生」接管。
 - **只读默认**：`--inspect`、`--resume --dry-run` 不写盘、不发指令。

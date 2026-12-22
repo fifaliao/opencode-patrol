@@ -934,6 +934,64 @@ def test_local_db_backend():
           rc == 0 and ("report-only" in out or "跳过" in out), out[-300:])
 
 
+# ============================================================ 18b. 已由派生子会话完成 → 父会话判 done
+def test_done_child_parent():
+    section("18b. 任务已由其派生子会话完成 → 父会话不再恢复")
+
+    # (1) LocalDB.done_child_parent_ids：DB 事实驱动
+    d = fresh_dir()
+    dbp = os.path.join(d, "opencode.db")
+    con = sqlite3.connect(dbp)
+    con.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, title TEXT, directory TEXT, "
+                "path TEXT, model TEXT, agent TEXT, idle_outcome TEXT, time_updated INTEGER, "
+                "time_idle INTEGER, time_busy INTEGER)")
+    con.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, "
+                "time_created INTEGER, time_updated INTEGER, data TEXT)")
+    # 父 P 失败，但其子 C（parent=P）succeeded → P 判 done
+    # 父 P2 失败，其子 C2（parent=P2）failed → P2 不应判 done
+    con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("P", None, "父失败", "e:/p", "e:/p", json.dumps(AXON_DEEPSEEK), "build",
+                 "failed", OLD, OLD, 0))
+    con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("C", "P", "↻resume: 父任务", "e:/p", "e:/p", json.dumps(AXON_DEEPSEEK), "build",
+                 "succeeded", OLD, OLD, 0))
+    con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("P2", None, "父失败2", "e:/p", "e:/p", json.dumps(AXON_DEEPSEEK), "build",
+                 "failed", OLD, OLD, 0))
+    con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("C2", "P2", "↻resume: 父任务2", "e:/p", "e:/p", json.dumps(AXON_DEEPSEEK), "build",
+                 "failed", OLD, OLD, 0))
+    con.commit()
+    con.close()
+    ldb = LocalDB(dbp)
+    dp = ldb.done_child_parent_ids()
+    check("done_child_parent_ids 只含子会话 succeeded/completed 的父会话",
+          dp == {"P"} and "P2" not in dp, dp)
+    # canceled 不算「活干完了」→ 不应判 done（可覆盖默认参数验证）
+    ldb.close()
+
+    # (2) 集成：mock 远端，父失败但子 succeeded（子.parent=父）→ 父不恢复；普通失败仍恢复
+    STATE.reset()
+    STATE.sessions = [
+        mk("ses_done_parent", "父-任务已完成", "failed", AXON_DEEPSEEK),
+        mk("ses_done_child", "↻resume:父-任务已完成", "succeeded", AXON_DEEPSEEK,
+           parent_id="ses_done_parent"),
+        mk("ses_plain", "普通失败", "failed", AXON_DEEPSEEK),
+    ]
+    STATE.messages = {
+        s: [msg_user("做任务"), msg_err("provider.error", "Provider response headers timed out after 60000ms")]
+        for s in ("ses_done_parent", "ses_done_child", "ses_plain")
+    }
+    d2 = fresh_dir()
+    p = write_cfg(d2, make_cfg(d2))
+    rc, out = run_patrol(p, ["--resume", "--explain", "--client", "mock"])
+    sent = {x["sid"]: x["text"] for x in actions(STATE.log, "send_prompt")}
+    check("父会话（子已完成）不被恢复", "ses_done_parent" not in sent, list(sent))
+    check("普通失败会话仍恢复", "ses_plain" in sent, list(sent))
+    check("--explain 标注父会话跳过原因",
+          "已由其派生子会话完成" in out and "父-任务已完成" in out, out[-500:])
+
+
 # ============================================================ 19. CLI 路径
 def test_cli_paths():
     section("19. CLI 路径（check-config / cooldowns / reset-journal / json）")
@@ -1551,6 +1609,7 @@ def main():
     test_e2e_recent_protection()
     test_e2e_parent_derive_fallback()
     test_local_db_backend()
+    test_done_child_parent()
     test_cli_paths()
     test_readonly_boundary()
     test_config_layering_and_roles()
