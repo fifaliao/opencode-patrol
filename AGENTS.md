@@ -9,14 +9,22 @@ Start with `SKILL.md` (the skill manifest + authoritative user guide). `referenc
 - `scripts/patrol.py` — main entrypoint (zero third-party deps, stdlib only).
 - `scripts/opencode_client.py` — zero-dep HTTP client; `scripts/local_db.py` — read-only SQLite backend; `scripts/workbuddy.py` — workbuddy ledger discovery (read-only).
 - `tests/test_patrol.py` — full offline suite with a built-in mock opencode HTTP server + temp SQLite.
+- `commands/*.md` — 6 OpenCode slash commands (`/tdd-*`), install to `~/.config/opencode/commands/`.
 
 ## Commands
 
-- **Run all tests**: `python tests/test_patrol.py` from the repo root (exit code 0 = all pass). The suite boots its own mock server in `main()` and uses hand-rolled `check()` — run it this way, **not** via `pytest`.
+- **Run all tests**: `python tests/test_patrol.py` from repo root (exit code 0 = all pass). The suite boots its own mock server in `main()` and uses hand-rolled `check()` — run it this way, **not** via `pytest`.
 - **Read-only patrol**: `python scripts/patrol.py --inspect [--json]`
 - **Resume dry-run** (read-only): `python scripts/patrol.py --resume --dry-run --explain --client local --limit 40`
 - **Real resume**: `python scripts/patrol.py --patrol` — **sends real resume prompts**; needs explicit confirmation.
 - **Self-check**: `python scripts/patrol.py --check-config`; automation spec: `python scripts/patrol.py --print-automation`.
+- **Slash commands** (install `commands/*.md` to `~/.config/opencode/commands/`):
+  - `/tdd-init` — generate config (shared or project-level)
+  - `/tdd-inspect` — read-only patrol with explanation
+  - `/tdd-dry-run` — resume rehearsal (read-only)
+  - `/tdd-resume` — real resume (with built-in confirmation gate)
+  - `/tdd-check` — config/node/role/cooldown self-check
+  - `/tdd-automation` — create dual-role cron tasks via automation tool
 
 ## Non-obvious constraints
 
@@ -26,9 +34,33 @@ Start with `SKILL.md` (the skill manifest + authoritative user guide). `referenc
 - **Node HTTP timeouts are bounded**: `nodes[].http_timeout` / `nodes[].short_timeout` (defaults 15s/6s). Keep them tight; the old 60s default let one dead/redirecting node eat ~60s per request and stall a whole round.
 - **Transport-timeout sessions cannot be fixed in place**: in-place resume re-sends to the **same** session, which keeps its stored model — a dead model (e.g. one that always `Timed out waiting for response headers`) loops forever. Escalation is `patrol.transport_stall_attempts_max` (default 3): after that many consecutive transport-timeout in-place resumes, patrol writes a cooldown for the failing model and `_switch_model`s to the fallback chain. The stall guard does **not** catch this case — its `stalled` check needs non-growing message count, but every failed resume *adds* messages.
 - **Version + changelog bump in lockstep**: when behavior changes, bump `SKILL.md` front-matter `version` **and** add a top entry to `references/changelog.md`.
+- **Config directory renamed** (v1.2.7): `~/.config/opencode-patrol/` → `~/.config/opencode-tdd/`; project dir `.opencode-patrol/` → `.opencode-tdd/`; env var `OPENCODE_PATROL_CONFIG` → `OPENCODE_TDD_CONFIG`. Migration: move files, update `cooldowns_file`/`journal_file` paths in config.
+- **Slash commands renamed** (v1.2.7): `/patrol-*` → `/tdd-*`. Re-install `commands/*.md` to `~/.config/opencode/commands/`.
 
 ## Known state / gotchas
 
 - Test suite is currently **222 pass / 9 fail**. The 9 failures are **pre-existing test drift** — assertions still expect `modelID` keys after `model_to_wire` switched to `id` (commit `9e35af4`), plus a few related model-chain/`available_models` cases. They are not regressions from normal edits; verify before "fixing" them.
 - **Windows GBK console**: printing non-ASCII to a redirected stream raises `UnicodeEncodeError`. Set `$env:PYTHONIOENCODING='utf-8'` (or `python -u` + UTF-8 file redirect) when capturing output.
 - **Git "dubious ownership"**: this repo's `.git` is owned by `Administrators`; a normal user gets `fatal: detected dubious ownership`. Fix once: `git config --global --add safe.directory E:/wbspace/skills/opencode-patrol`.
+- **Rune web shell**: local node with `base_url` pointing to Rune web returns HTML, not JSON. Patrol still works via SQLite; **recovery degrades to read-only report**. To enable local recovery, run `opencode serve --hostname 127.0.0.1 --port <port> --cors` and point `base_url` to that port.
+- **workbuddy_stages filter excludes plain 429/midwork sessions**: if roles enable `workbuddy_stages`, sessions without workbuddy metadata (`tdd_stage=""`) are excluded from **both** roles. Cover them with a separate `--patrol --no-workbuddy` round (deduped by journal + `↻resume:` prefix + recent-window guard).
+- **Child session succeeded → parent marked done**: parent sessions with a child `succeeded`/`completed` are classified `done` and skipped, based on DB facts (not journal). `--force` / `--reset-journal` do **not** override this — recovering an already-completed task is meaningless.
+
+## Testing
+
+```bash
+cd e:\wbspace\skills\opencode-patrol
+python tests/test_patrol.py
+```
+
+- Zero deps, fully offline (mock HTTP server + temp SQLite).
+- Run via `python tests/test_patrol.py` (not pytest) — the script has its own `main()` and `check()` harness.
+- Current baseline: 222 pass, 9 pre-existing failures (model key rename drift).
+
+## References
+
+- `SKILL.md` — authoritative user guide, command reference, config schema
+- `references/recovery-protocol.md` — session classification, error taxonomy, cooldown ledger, 429 decision tree, switch mechanics
+- `references/changelog.md` — versioned evolution log with rationale
+- `config.example.json` — machine-level config template (placeholders only)
+- `commands/*.md` — slash command sources (install to `~/.config/opencode/commands/`)
