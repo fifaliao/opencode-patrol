@@ -1877,6 +1877,24 @@ def test_push_single_file():
     check("--push-file 写回该文件", "账本 task_one.json" in out, out[-300:])
 
 
+# ============================================================ 37. --push 接线 main()
+def test_push_cli_main():
+    section("37. --push 接线 main()（端到端 CLI 分发）")
+    STATE.reset()
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    task = task_queue.new_task("T1", "修好登录", "实现登录", owner_role="dev_lead")
+    task_queue.save_tasks(ledger, [task])
+    before = read_json(ledger)
+
+    rc, out = run_patrol(cfgp, ["--push", "--dry-run", "--task-dir", d, "--push-sync", "none"])
+    check("--push CLI 返回 0", rc == 0, rc)
+    check("--push --dry-run 输出派发/收结果摘要", "派发" in out and "收结果" in out, out[-300:])
+    check("--push --dry-run 账本不变（dry-run 不写盘）", read_json(ledger) == before, read_json(ledger))
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -1921,6 +1939,7 @@ def main():
     test_push_collect_result()
     test_push_dry_run_readonly()
     test_push_single_file()
+    test_push_cli_main()
 
     srv.shutdown()
     print("\n" + "=" * 56)

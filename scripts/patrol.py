@@ -2191,6 +2191,9 @@ def main(argv=None):
 
     cfg = load_config(args.config, project_dir=(args.project or None))
 
+    if args.push:
+        return cmd_push(cfg, args)
+
     if args.check_config:
         return check_config(cfg, opts)
     if args.roles:
