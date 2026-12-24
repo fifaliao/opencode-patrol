@@ -41,7 +41,7 @@
       "agent": "build",
       "model": "axonhub/deepseek",
       "stage": "GREEN",
-      "status": "pending",            // pending | dispatched | running | done | failed
+      "status": "pending",            // pending | dispatched | done | failed
       "dispatch_node": "",            // 派发到的节点名
       "dispatch_session": "",         // 工作节点上的会话 id
       "dispatched_at": "",
@@ -67,6 +67,7 @@
        a. 查 dispatch_session 的 outcome（工作节点 HTTP API get_session）
        b. succeeded/completed → status=done, result
        c. failed → status=failed, result（留待恢复逻辑）
+       d. 其它（运行中/无终态）→ 保持 status=dispatched，待下轮再收结果
 ```
 
 ## 5. 与现有恢复联动
@@ -78,7 +79,7 @@
 
 ```powershell
 python patrol.py --push [--task-dir <目录>] [--node <只推指定节点>] [--limit N] [--dry-run] [--explain]
-python patrol.py --push-file <path.json> [--task-dir <目录>]   # 从外部 JSON 导入任务进账本
+python patrol.py --push-file <path.json> [--task-dir <目录>]   # 仅导入任务进账本（不推送）；随后另跑 --push 分发
 ```
 
 - `--task-dir <目录>`：覆盖默认账本目录 `./tdd`（账本文件为 `<目录>/tasks.json`）。
