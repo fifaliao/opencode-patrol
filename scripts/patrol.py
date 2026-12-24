@@ -1990,12 +1990,14 @@ def cmd_push(cfg, args):
     now_m = now_ms()
 
     # ---- 2. git pull（失败仅告警，不中断派发）----
-    if args.push_sync in ("pull", "both"):
-        repo = tq.find_repo_root(task_dir)
+    repo = tq.find_repo_root(task_dir)
+    if args.push_sync in ("pull", "both") and not args.dry_run:
         try:
             tq.git_pull(repo)
         except Exception as e:
             print("[warn] git pull 失败: %s" % e)
+    elif args.push_sync in ("pull", "both") and args.dry_run:
+        print("[dry-run] 跳过 git pull")
 
     # ---- 3. 加载任务账本 ----
     if args.push_file:
@@ -2017,6 +2019,7 @@ def cmd_push(cfg, args):
         node = Node(spec, cfg)
         cc = node.cc()
         if not cc:
+            node.close()
             continue
         try:
             sess = cc.get_session(sid)
@@ -2062,12 +2065,12 @@ def cmd_push(cfg, args):
 
     # ---- 7. 循环 pick_node 派发 ----
     dispatched_count = 0
-    skipped_full = 0
+    skipped = 0
 
     for task in pending:
         pick = tq.pick_node(candidate_nodes, running_map)
         if pick is None:
-            skipped_full += 1
+            skipped += 1
             continue
 
         node_name, _slots = pick
@@ -2076,7 +2079,7 @@ def cmd_push(cfg, args):
         cc = node.cc()
         if not cc:
             node.close()
-            skipped_full += 1
+            skipped += 1
             continue
 
         if args.dry_run:
@@ -2089,6 +2092,8 @@ def cmd_push(cfg, args):
 
         try:
             kwargs = {"model": task.get("model"), "title": task.get("title")}
+            if task.get("agent"):
+                kwargs["agent"] = task["agent"]
             if task.get("workdir"):
                 kwargs["directory"] = task["workdir"]
             resp = cc.create_session(**kwargs)
@@ -2101,10 +2106,10 @@ def cmd_push(cfg, args):
                 dispatched_count += 1
                 running_map[node_name] = running_map.get(node_name, 0) + 1
             else:
-                skipped_full += 1
+                skipped += 1
         except Exception as e:
             print("[warn] 派发失败 %s: %s" % (task.get("task_id"), str(e)[:80]))
-            skipped_full += 1
+            skipped += 1
         finally:
             node.close()
 
@@ -2114,7 +2119,6 @@ def cmd_push(cfg, args):
 
     # ---- 9. git commit ----
     if args.push_sync in ("commit", "both") and not args.dry_run:
-        repo = tq.find_repo_root(task_dir)
         if args.push_file:
             tq.run_git(repo, ["add", args.push_file])
             tq.run_git(repo, ["commit", "-m", "同步任务账本"])
@@ -2122,8 +2126,8 @@ def cmd_push(cfg, args):
             tq.git_commit(repo, "同步任务账本")
 
     # ---- 10. 摘要 ----
-    print("派发 %d | 收结果 %d | 全满跳过 %d | 账本 %s"
-          % (dispatched_count, collected, skipped_full, os.path.basename(ledger)))
+    print("派发 %d | 收结果 %d | 跳过 %d | 账本 %s"
+          % (dispatched_count, collected, skipped, os.path.basename(ledger)))
     return 0
 
 

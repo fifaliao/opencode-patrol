@@ -165,7 +165,7 @@ def _normalize_result(result):
         return result[0], result[1] or "", result[2] or ""
     if isinstance(result, int):
         return result, "", ""
-    return 0, "", ""
+    raise TypeError("_normalize_result: 无法识别的返回值类型 %r" % type(result).__name__)
 
 
 def run_git(repo, args, git="git"):

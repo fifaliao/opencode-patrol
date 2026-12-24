@@ -137,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
             sid = "ses_child_%d" % STATE.counter["n"]
             STATE.log.append({"action": "create_session", "parentID": body.get("parentID"),
                               "model": body.get("model"), "new_sid": sid,
-                              "title": body.get("title")})
+                              "title": body.get("title"), "agent": body.get("agent")})
             STATE.sessions.append({
                 "id": sid, "title": body.get("title", ""), "outcome": "",
                 "model": body.get("model") or {},
@@ -1787,12 +1787,13 @@ def test_push_end_to_end():
         cm = creates[0].get("model") or {}
         check("create_session 带任务模型", cm == "x/a", cm)
         check("create_session 带任务标题", creates[0].get("title") == "修好登录", creates[0])
+        check("create_session 带任务 agent", creates[0].get("agent") == "build", creates[0])
     t2 = task_queue.load_tasks(ledger)[0]
     check("任务 → dispatched", t2.get("status") == "dispatched", t2)
     check("派发节点 = A（B 全满被跳过）", t2.get("dispatch_node") == "A", t2)
     check("派发会话非空", bool(t2.get("dispatch_session")), t2)
     check("派发时间戳已写", bool(t2.get("dispatched_at")), t2)
-    check("摘要输出正确", "派发 1 | 收结果 0 | 全满跳过 0" in out, out[-300:])
+    check("摘要输出正确", "派发 1 | 收结果 0 | 跳过 0" in out, out[-300:])
     check("返回码 0", rc == 0, rc)
 
 
