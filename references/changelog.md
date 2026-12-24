@@ -1,5 +1,13 @@
 # Changelog — opencode-tdd
 
+## 1.2.9 — 2026-12-24（新增 --push 主节点→工作节点任务分发）
+
+- **新增 `--push`**：主节点→工作节点任务分发。从 `docs/tdd/tasks.json`（经 git 同步的共享账本）读任务，**负载均衡到最空节点**（空闲位 = `concurrency_limit` − 运行中会话数），经工作节点 HTTP API `create_session` + `send_prompt` 直接建会话分派，不访问工作节点文件系统；每轮同时用 `get_session` 收结果（`dispatched → done/failed`）。状态机 `pending → dispatched → done/failed`（无 running 状态）。
+- **新参数**：`--push`（进入派发模式）、`--push-file <path>`（只派发单任务文件）、`--push-sync {none,pull,commit,both}`（默认 `both`，先 pull 再 commit）、`--task-dir <dir>`（账本目录，默认 `docs/tdd`）；复用既有 `--role`（按 `owner_role` 过滤）与 `--dry-run`（只读演练）。
+- **新模块** `scripts/task_queue.py`：账本读写（原子写）+ 状态机 + 并发槽位/节点选择 + git 同步助手；纯标准库、不 import `patrol.py`。
+- **跨角色接力**：研发负责人（dev_lead，管 local/iwntrue）与测试负责人（test_lead，管 etotem/189/248/204）共用同一 git 仓库下的 `docs/tdd/tasks.json`，任务状态可交互。
+- **验证**：全量测试 308 通过 / 9 失败（9 项为既有基线漂移，非本特性引入）。
+
 ## 1.2.8 — 2026-12-23（新增斜杠命令 /tdd-init）
 
 - **新增 `/tdd-init`**：生成默认配置（机器级共用 `--init`，或项目级 `--init --install-mode project --project <目录>`）；默认**不覆盖**已有配置，需 `--force` 才覆盖。文件 `commands/tdd-init.md`，已重装到 `~/.config/opencode/commands/`；SKILL.md 斜杠命令表新增一行（`commands/` 现 6 条）。

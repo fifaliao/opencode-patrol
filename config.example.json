@@ -5,6 +5,7 @@
   "project_root": "",
   "cooldowns_file": "~/.config/opencode-tdd/model_cooldowns.json",
   "journal_file": "~/.config/opencode-tdd/recovery_journal.json",
+  "task_dir": "docs/tdd",
   "nodes": [
     {
       "name": "local",

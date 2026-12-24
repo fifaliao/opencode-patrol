@@ -1,11 +1,11 @@
 ---
 name: opencode-tdd
-version: 1.2.8
+version: 1.2.9
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
-description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
-description_en: "Patrol local & remote opencode sessions and auto-recover interrupted tasks; on 429/rate-limit, recover per-vendor rules either in-place or by switching to a fallback-chain model."
-description: 巡检本地/远程 opencode 会话并恢复中断任务。触发词：巡检、会话巡检、opencode 巡检、恢复中断、断点续做、中断恢复、429 恢复、限流恢复、换模型恢复、fallback 恢复、本地 opencode、远程 opencode、patrol、recover。
+description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
+description_en: "Patrol local & remote opencode sessions and auto-recover interrupted tasks, and dispatch tasks from the main node to worker nodes; on 429/rate-limit, recover per-vendor rules either in-place or by switching to a fallback-chain model."
+description: 巡检本地/远程 opencode 会话并恢复中断任务，并可由主节点向工作节点分派任务。触发词：巡检、会话巡检、opencode 巡检、恢复中断、断点续做、中断恢复、429 恢复、限流恢复、换模型恢复、fallback 恢复、本地 opencode、远程 opencode、patrol、recover、派发、任务分发、push。
 agent_created: true
 usageExamples:
   - "巡检一下本地和远程的 opencode 会话，把中断的任务恢复起来"
@@ -43,6 +43,44 @@ usageExamples:
 | 配置自检 | `--check-config` | 节点可达性 / 本地 DB / 供应商规则自检 |
 | 冷却账本 | `--cooldowns [--clear-cooldowns]` | 查看/清理模型冷却 |
 | 清恢复日志 | `--reset-journal` | 解除防重复派生守卫（允许对已派生会话再处置） |
+| 任务分发 | `--push` | 进入派发模式（主节点→工作节点任务分发） |
+| 单任务文件 | `--push-file <path>` | 只派发单任务文件（可选；缺省用账本 tasks.json） |
+| git 同步模式 | `--push-sync {none,pull,commit,both}` | git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit） |
+| 账本目录 | `--task-dir <dir>` | 任务账本目录（默认 docs/tdd） |
+
+## 任务账本（docs/tdd/tasks.json）
+
+`--push` 派发模式读写的共享任务账本，位于 git 仓库内的 `docs/tdd/tasks.json`（目录由 `--task-dir` / `cfg.task_dir` 指定，默认 `docs/tdd`）。研发负责人（`dev_lead`，管 local/iwntrue）与测试负责人（`test_lead`，管 etotem/189/248/204）共用同一文件，任务状态可交互。
+
+### 字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `task_id` | string | 任务唯一标识 |
+| `title` | string | 任务标题 |
+| `prompt` | string | 派发给工作节点的续做指令 |
+| `workdir` | string | 工作节点执行目录 |
+| `agent` | string | 指定 subagent（如 `build` / `plan` / `test`） |
+| `model` | string | 指定模型（`providerID/modelID` 或裸 `modelID`） |
+| `stage` | string | TDD 阶段（GREEN / YELLOW / IMPL / RED 等），供 `--role` 按 `workbuddy_stages` 过滤 |
+| `owner_role` | string | 归属角色（`dev_lead` / `test_lead`），`--role` 按此过滤 |
+| `status` | string | 见下方状态机 |
+| `dispatch_node` | string | 派发到的工作节点名 |
+| `dispatch_session` | string | 派发创建的 opencode 会话 id |
+| `dispatched_at` | string | 派发时间（ISO 8601） |
+| `result` | string | 结果摘要（done/failed 时填写） |
+
+### 状态机
+
+```
+pending → dispatched → done/failed
+```
+
+- **pending**：待派发。`--push` 负载均衡到最空节点（空闲位 = `concurrency_limit` − 运行中会话数），经工作节点 HTTP API `create_session` + `send_prompt` 直接建会话分派，不访问工作节点文件系统。
+- **dispatched**：已派发，等待结果。每轮同时用 `get_session` 收结果。
+- **done / failed**：终态。`result` 字段记录结果摘要。
+
+> 无 `running` 状态——派发即进入 `dispatched`，不重复派发。
 
 ## workbuddy 任务联动（自动发现，零配置）
 
