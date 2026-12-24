@@ -44,6 +44,7 @@ if SCRIPTS not in sys.path:
 import patrol  # noqa: E402
 from local_db import LocalDB, TERMINAL_OUTCOMES  # noqa: E402
 import workbuddy  # noqa: E402
+import task_queue  # noqa: E402
 
 NOW = int(time.time() * 1000)
 OLD = NOW - 60 * 60 * 1000          # 1 小时前（超近窗）
@@ -1585,6 +1586,152 @@ def test_run_budget_global():
 
 
 # ============================================================ main
+# ============================================================ 28. 任务账本读写（task_queue）
+def test_task_queue_ledger():
+    section("28. 任务账本读写（tasks.json）")
+    d = fresh_dir()
+    path = task_queue.ledger_path(d)
+    check("ledger_path 指向 tasks.json", path == os.path.join(d, "tasks.json"), path)
+    check("缺失账本 load_tasks → []", task_queue.load_tasks(path) == [])
+
+    t = task_queue.new_task("T1", "修好登录", "实现登录", workdir="w", agent="build",
+                           model="axonhub/deepseek", stage="impl", owner_role="dev_lead")
+    check("new_task 默认 status=pending", t.get("status") == "pending", t)
+    for k in ("task_id", "title", "prompt", "workdir", "agent", "model", "stage", "owner_role", "status"):
+        check("new_task 含字段 %s" % k, k in t)
+    check("new_task 必填字段落值", t["task_id"] == "T1" and t["title"] == "修好登录" and t["prompt"] == "实现登录")
+    check("new_task 可选字段默认 None", task_queue.new_task("T2", "t", "p").get("agent") is None)
+
+    task_queue.save_tasks(path, [t])
+    check("save→load 往返相等", task_queue.load_tasks(path) == [t])
+    check("写后无 .tmp.* 残留", [f for f in os.listdir(d) if ".tmp." in f] == [], os.listdir(d))
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    check("账本文件无 ASCII 转义（UTF-8 原文）", "修好登录" in raw and "\\u" not in raw)
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{ not json")
+    check("坏 JSON load_tasks → []", task_queue.load_tasks(path) == [])
+    task_queue.save_tasks(path, {"task_id": "T1"})
+    check("非 list load_tasks → []", task_queue.load_tasks(path) == [])
+
+    deep = os.path.join(d, "sub", "deep", "tasks.json")
+    task_queue.save_tasks(deep, [t])
+    check("父目录不存在时自动创建", task_queue.load_tasks(deep) == [t])
+
+
+# ============================================================ 29. 任务状态机
+def test_task_queue_state():
+    section("29. 任务状态机（合法/非法转移）")
+    t = task_queue.new_task("T1", "t", "p")
+    task_queue.transition(t, "dispatched")
+    check("pending→dispatched 合法", t.get("status") == "dispatched", t)
+    task_queue.transition(t, "done", finished_at="now")
+    check("dispatched→done 合法", t.get("status") == "done" and t.get("finished_at") == "now", t)
+
+    t2 = task_queue.new_task("T2", "t", "p")
+    task_queue.transition(t2, "dispatched", node="remote")
+    task_queue.transition(t2, "failed")
+    check("dispatched→failed 合法", t2.get("status") == "failed" and t2.get("node") == "remote", t2)
+
+    t3 = task_queue.new_task("T3", "t", "p")
+    task_queue.transition(t3, "failed")
+    check("pending→failed 合法（派发前取消）", t3.get("status") == "failed", t3)
+
+    for cur, nxt in (("done", "pending"), ("done", "dispatched"), ("pending", "done"),
+                     ("failed", "dispatched"), ("", "dispatched")):
+        tt = task_queue.new_task("TX", "t", "p")
+        tt["status"] = cur
+        try:
+            task_queue.transition(tt, nxt)
+            check("非法转移 %r→%r 抛 ValueError" % (cur, nxt), False, "未抛异常")
+        except ValueError:
+            check("非法转移 %r→%r 抛 ValueError" % (cur, nxt), True)
+
+
+# ============================================================ 30. 节点选择与任务查询
+def test_task_queue_pick():
+    section("30. 节点选择与任务查询")
+    nodes = [{"name": "a", "concurrency_limit": 4},
+             {"name": "b", "concurrency_limit": 2},
+             {"name": "c", "concurrency_limit": 3}]
+    check("free_slots 正常", task_queue.free_slots(1, 4) == 3)
+    check("free_slots 下限 0", task_queue.free_slots(5, 4) == 0)
+
+    picked = task_queue.pick_node(nodes, {"a": 2, "b": 2, "c": 3})  # 空位 a=2 b=0 c=0
+    check("pick_node 选最多空位", picked == ("a", 2), picked)
+    check("pick_node 无运行记录按 0 计", task_queue.pick_node(nodes, {}) == ("a", 4))
+    check("全满 pick_node → None", task_queue.pick_node(nodes, {"a": 4, "b": 2, "c": 3}) is None)
+
+    tasks = [task_queue.new_task("T1", "t", "p", owner_role="dev_lead"),
+             task_queue.new_task("T2", "t", "p", owner_role="test_lead"),
+             task_queue.new_task("T3", "t", "p")]
+    tasks[2]["status"] = "dispatched"
+    check("pending_for(role=None) 返回全部 pending",
+          [x["task_id"] for x in task_queue.pending_for(tasks)] == ["T1", "T2"])
+    check("pending_for 按 role 只留匹配 owner_role",
+          [x["task_id"] for x in task_queue.pending_for(tasks, role="dev_lead")] == ["T1"])
+    check("pending_for 过滤非 pending",
+          [x["task_id"] for x in task_queue.dispatched_for(tasks)] == ["T3"])
+    check("空账本 pending_for → []", task_queue.pending_for([]) == [])
+
+
+# ============================================================ 31. git 同步助手
+def test_task_queue_git():
+    section("31. git 同步助手（可注入 fake git）")
+    import subprocess as _sp
+    calls = []
+
+    def fake_git(args):
+        calls.append(list(args))
+        return 0, "", ""
+
+    task_queue.git_pull("repo", git=fake_git)
+    check("git_pull 用 pull --rebase", calls[-1] == ["-C", "repo", "pull", "--rebase"], calls[-1])
+
+    calls.clear()
+    task_queue.git_commit("repo", "msg1", git=fake_git)
+    check("git_commit 先 add tasks.json", ["-C", "repo", "add", "tasks.json"] in calls, calls)
+    check("git_commit 后 commit -m msg", ["-C", "repo", "commit", "-m", "msg1"] in calls, calls)
+    check("git_commit add 先于 commit", calls.index(["-C", "repo", "add", "tasks.json"])
+          < calls.index(["-C", "repo", "commit", "-m", "msg1"]))
+
+    calls.clear()
+    task_queue.git_sync("repo", "both", git=fake_git)
+    check("git_sync(both) 先 pull", calls[0] == ["-C", "repo", "pull", "--rebase"], calls)
+    check("git_sync(both) 后 commit",
+          any(c[:3] == ["-C", "repo", "commit"] and "-m" in c for c in calls[1:]), calls)
+
+    calls.clear()
+    task_queue.git_sync("repo", "none", git=fake_git)
+    check("git_sync(none) 不调用 git", calls == [])
+
+    rc, out, err = task_queue.run_git(fresh_dir(), ["--version"], git="git")
+    check("run_git 字符串 git 返回三元组", isinstance(rc, int) and isinstance(out, str) and isinstance(err, str))
+
+    proc = _sp.CompletedProcess(args=[], returncode=3, stdout="out", stderr="err")
+    check("run_git 归一化 CompletedProcess",
+          task_queue.run_git("repo", ["x"], git=lambda a: proc) == (3, "out", "err"))
+    check("run_git 归一化 (rc,out,err) 元组",
+          task_queue.run_git("repo", ["x"], git=lambda a: (7, "o", "e")) == (7, "o", "e"))
+
+    root = fresh_dir()
+    os.makedirs(os.path.join(root, "docs", "tdd"))
+    open(os.path.join(root, ".git"), "w", encoding="utf-8").close()
+    check("find_repo_root 从 docs/tdd 上溯到含 .git 的目录",
+          task_queue.find_repo_root(os.path.join(root, "docs", "tdd")) == root)
+    root2 = fresh_dir()
+    os.makedirs(os.path.join(root2, ".git"))  # .git 为目录
+    sub = os.path.join(root2, "a", "b")
+    os.makedirs(sub)
+    check("find_repo_root 识别 .git 目录", task_queue.find_repo_root(sub) == root2)
+    none_root = fresh_dir()
+    deep = os.path.join(none_root, "x", "y")
+    os.makedirs(deep)
+    check("find_repo_root 找不到返回自身", task_queue.find_repo_root(deep) == deep)
+    check("DEFAULT_TASK_DIR 常量", task_queue.DEFAULT_TASK_DIR == "docs/tdd")
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -1619,6 +1766,10 @@ def main():
     test_node_model_chain()
     test_web_shell_prefix()
     test_run_budget_global()
+    test_task_queue_ledger()
+    test_task_queue_state()
+    test_task_queue_pick()
+    test_task_queue_git()
 
     srv.shutdown()
     print("\n" + "=" * 56)
