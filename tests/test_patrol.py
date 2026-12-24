@@ -1732,6 +1732,151 @@ def test_task_queue_git():
     check("DEFAULT_TASK_DIR 常量", task_queue.DEFAULT_TASK_DIR == "docs/tdd")
 
 
+# ============================================================ 32. --push CLI 参数解析
+def test_cli_push_args():
+    section("32. --push CLI 参数解析")
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", "X", "--push-sync", "pull", "--role", "dev_lead"])
+    check("--push 解析为 True", args.push is True)
+    check("--task-dir 解析为 X", args.task_dir == "X", args.task_dir)
+    check("--push-sync 解析为 pull", args.push_sync == "pull", args.push_sync)
+    check("--role 解析为 dev_lead", args.role == "dev_lead", args.role)
+    # 默认值
+    d = patrol.build_parser().parse_args(["--push"])
+    check("--push-sync 默认 both", d.push_sync == "both", d.push_sync)
+    check("--task-dir 默认空", d.task_dir == "", d.task_dir)
+    check("--push-file 默认空", d.push_file == "", d.push_file)
+
+
+# ============================================================ 33. --push 端到端
+def test_push_end_to_end():
+    section("33. --push 端到端：主节点→工作节点分发 + 状态回写")
+    STATE.reset()
+    # 预置 4 个 running 会话：B(并发4) 满 / A(并发10) 有余位
+    STATE.sessions = [
+        mk("run_%d" % i, "运行中%d" % i, "", AXON_DEEPSEEK,
+           updated=RECENT, mode="running")
+        for i in range(4)
+    ]
+    d = fresh_dir()
+    nodes = [
+        {"name": "A", "scope": "remote", "base_url": "http://127.0.0.1:%d" % PORT,
+         "username": "opencode", "password": "x", "enabled": True, "concurrency_limit": 10},
+        {"name": "B", "scope": "remote", "base_url": "http://127.0.0.1:%d" % PORT,
+         "username": "opencode", "password": "x", "enabled": True, "concurrency_limit": 4},
+    ]
+    cfg = make_cfg(d, nodes=nodes)
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    task = task_queue.new_task("T1", "修好登录", "实现登录", workdir="w", agent="build",
+                               model="x/a", stage="impl", owner_role="dev_lead")
+    task_queue.save_tasks(ledger, [task])
+
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d, "--push-sync", "none", "--role", "dev_lead"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    creates = actions(STATE.log, "create_session")
+    prompts = actions(STATE.log, "send_prompt")
+    check("--push 创建会话", len(creates) == 1, creates)
+    check("--push 发送指令", len(prompts) == 1, prompts)
+    if creates:
+        cm = creates[0].get("model") or {}
+        check("create_session 带任务模型", cm == "x/a", cm)
+        check("create_session 带任务标题", creates[0].get("title") == "修好登录", creates[0])
+    t2 = task_queue.load_tasks(ledger)[0]
+    check("任务 → dispatched", t2.get("status") == "dispatched", t2)
+    check("派发节点 = A（B 全满被跳过）", t2.get("dispatch_node") == "A", t2)
+    check("派发会话非空", bool(t2.get("dispatch_session")), t2)
+    check("派发时间戳已写", bool(t2.get("dispatched_at")), t2)
+    check("摘要输出正确", "派发 1 | 收结果 0 | 全满跳过 0" in out, out[-300:])
+    check("返回码 0", rc == 0, rc)
+
+
+# ============================================================ 34. --push 收结果
+def test_push_collect_result():
+    section("34. --push 收结果（dispatched → done/failed）")
+    STATE.reset()
+    STATE.sessions = [
+        mk("ses_ok", "成功任务", "succeeded", AXON_DEEPSEEK),
+        mk("ses_bad", "失败任务", "failed", AXON_DEEPSEEK),
+    ]
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    t_ok = task_queue.new_task("T_OK", "成功", "p", owner_role="dev_lead")
+    task_queue.transition(t_ok, "dispatched", dispatch_node="mock", dispatch_session="ses_ok")
+    t_bad = task_queue.new_task("T_BAD", "失败", "p", owner_role="dev_lead")
+    task_queue.transition(t_bad, "dispatched", dispatch_node="mock", dispatch_session="ses_bad")
+    task_queue.save_tasks(ledger, [t_ok, t_bad])
+
+    args = patrol.build_parser().parse_args(["--push", "--task-dir", d, "--push-sync", "none"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    t2 = {t["task_id"]: t for t in task_queue.load_tasks(ledger)}
+    check("succeeded → done", t2.get("T_OK", {}).get("status") == "done", t2.get("T_OK"))
+    check("failed → failed", t2.get("T_BAD", {}).get("status") == "failed", t2.get("T_BAD"))
+    check("收结果摘要计数", "收结果 2" in out, out[-300:])
+    check("无新派发（已无 pending）", len(actions(STATE.log, "create_session")) == 0)
+
+
+# ============================================================ 35. --push --dry-run 只读
+def test_push_dry_run_readonly():
+    section("35. --push --dry-run 只读演练（不写盘/不发指令）")
+    STATE.reset()
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    task = task_queue.new_task("T1", "修好登录", "实现登录", owner_role="dev_lead")
+    task_queue.save_tasks(ledger, [task])
+    before = task_queue.load_tasks(ledger)
+
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d, "--push-sync", "none", "--role", "dev_lead", "--dry-run"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    check("--dry-run 不创建会话", len(actions(STATE.log, "create_session")) == 0,
+          actions(STATE.log, "create_session"))
+    check("--dry-run 不发送指令", len(actions(STATE.log, "send_prompt")) == 0)
+    check("--dry-run 账本状态不变", task_queue.load_tasks(ledger) == before,
+          task_queue.load_tasks(ledger))
+    check("--dry-run 输出演练动作", "[dry-run]" in out, out[-300:])
+
+
+# ============================================================ 36. --push --push-file 单文件
+def test_push_single_file():
+    section("36. --push --push-file 单任务文件（读/写/只 add 该文件）")
+    STATE.reset()
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfgp = write_cfg(d, cfg)
+    push_file = os.path.join(d, "task_one.json")
+    task = task_queue.new_task("T1", "修好登录", "实现登录", owner_role="dev_lead")
+    task_queue.save_tasks(push_file, [task])
+
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d, "--push-sync", "none", "--push-file", push_file])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    t2 = task_queue.load_tasks(push_file)[0]
+    check("--push-file 任务 → dispatched", t2.get("status") == "dispatched", t2)
+    check("--push-file 写回该文件", "账本 task_one.json" in out, out[-300:])
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -1770,6 +1915,12 @@ def main():
     test_task_queue_state()
     test_task_queue_pick()
     test_task_queue_git()
+
+    test_cli_push_args()
+    test_push_end_to_end()
+    test_push_collect_result()
+    test_push_dry_run_readonly()
+    test_push_single_file()
 
     srv.shutdown()
     print("\n" + "=" * 56)

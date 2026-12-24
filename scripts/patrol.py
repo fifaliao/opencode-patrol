@@ -48,6 +48,7 @@ if _HERE not in sys.path:
 from opencode_client import OpenCodeClient, OpenCodeError  # noqa: E402
 from local_db import LocalDB, LocalDBError, TERMINAL_OUTCOMES  # noqa: E402
 import workbuddy  # noqa: E402
+import task_queue as tq  # noqa: E402
 
 # ============================================================ 常量
 CONFIG_HOME = os.path.join(os.path.expanduser("~"), ".config", "opencode-tdd")
@@ -510,6 +511,8 @@ class Config:
         self.automation = raw.get("automation") or {}
         # workbuddy 任务账本自动发现（tdd-orchestrator 系列）
         self.workbuddy = raw.get("workbuddy") or {}
+        # 任务账本目录（--push 用）
+        self.task_dir = raw.get("task_dir")
 
     def node_spec(self, name):
         for n in self.nodes:
@@ -1968,8 +1971,165 @@ def cmd_roles(cfg, opts):
     return 0
 
 
+# ============================================================ 任务分发（--push）
+def cmd_push(cfg, args):
+    """主节点→工作节点任务分发。
+
+    1. 定位账本目录（--task-dir > cfg.task_dir > "docs/tdd"）
+    2. 按 push_sync 模式 git pull（失败仅告警）
+    3. 加载任务账本（--push-file 给定时只读该文件）
+    4. 先收结果：dispatched 任务 → get_session 查 outcome → done/failed/保持 dispatched
+    5. pending_for(按 --role 过滤)
+    6. 枚举候选节点 running 会话 → free_slots（--dry-run 也枚举但不写盘）
+    7. 循环 pick_node：全满跳过；否则 create_session + send_prompt → transition(dispatched, …)
+    8. save_tasks（--dry-run 跳过；--push-file 写回对应文件）
+    9. 按 push_sync 模式 git commit（--push-file 只 add 该文件）
+    10. 打印摘要
+    """
+    task_dir = args.task_dir or cfg.task_dir or tq.DEFAULT_TASK_DIR
+    now_m = now_ms()
+
+    # ---- 2. git pull（失败仅告警，不中断派发）----
+    if args.push_sync in ("pull", "both"):
+        repo = tq.find_repo_root(task_dir)
+        try:
+            tq.git_pull(repo)
+        except Exception as e:
+            print("[warn] git pull 失败: %s" % e)
+
+    # ---- 3. 加载任务账本 ----
+    if args.push_file:
+        ledger = args.push_file
+    else:
+        ledger = tq.ledger_path(task_dir)
+    tasks = tq.load_tasks(ledger)
+
+    # ---- 4. 先收结果：dispatched 任务查 session 结局 ----
+    collected = 0
+    for task in tq.dispatched_for(tasks):
+        sid = task.get("dispatch_session")
+        node_name = task.get("dispatch_node")
+        if not sid or not node_name:
+            continue
+        spec = cfg.node_spec(node_name)
+        if not spec:
+            continue
+        node = Node(spec, cfg)
+        cc = node.cc()
+        if not cc:
+            continue
+        try:
+            sess = cc.get_session(sid)
+            outcome = _outcome_of(sess)
+            if outcome in ("succeeded", "completed"):
+                tq.transition(task, "done", finished_at=now_m)
+                collected += 1
+            elif outcome == "failed":
+                tq.transition(task, "failed", finished_at=now_m)
+                collected += 1
+            # 其余保持 dispatched
+        except Exception as e:
+            print("[warn] 收结果失败 %s: %s" % (sid, str(e)[:80]))
+        finally:
+            node.close()
+
+    # ---- 5. pending 任务（按 --role 过滤）----
+    pending = tq.pending_for(tasks, args.role)
+
+    # ---- 6. 枚举候选节点 running 会话 ----
+    candidate_nodes = []
+    for spec in cfg.nodes:
+        if not spec.get("enabled", True):
+            continue
+        if args.client and spec.get("name") != args.client:
+            continue
+        candidate_nodes.append(spec)
+
+    running_map = {}
+    for spec in candidate_nodes:
+        node = Node(spec, cfg)
+        cc = node.cc()
+        name = spec.get("name")
+        if not cc or not name:
+            node.close()
+            continue
+        try:
+            sessions = node.list_sessions(limit=1000, since_ms=0)
+            running_map[name] = sum(1 for s in sessions if occupies_slot(s, now_m))
+        except Exception:
+            running_map[name] = 0
+        node.close()
+
+    # ---- 7. 循环 pick_node 派发 ----
+    dispatched_count = 0
+    skipped_full = 0
+
+    for task in pending:
+        pick = tq.pick_node(candidate_nodes, running_map)
+        if pick is None:
+            skipped_full += 1
+            continue
+
+        node_name, _slots = pick
+        spec = cfg.node_spec(node_name)
+        node = Node(spec, cfg)
+        cc = node.cc()
+        if not cc:
+            node.close()
+            skipped_full += 1
+            continue
+
+        if args.dry_run:
+            print("[dry-run] 派发 %s → %s（%s）"
+                  % (task.get("task_id"), node_name, (task.get("title") or "")[:40]))
+            dispatched_count += 1
+            running_map[node_name] = running_map.get(node_name, 0) + 1
+            node.close()
+            continue
+
+        try:
+            kwargs = {"model": task.get("model"), "title": task.get("title")}
+            if task.get("workdir"):
+                kwargs["directory"] = task["workdir"]
+            resp = cc.create_session(**kwargs)
+            sid = resp.get("id") or (resp.get("data") or {}).get("id")
+            if sid:
+                cc.send_prompt(sid, task.get("prompt", ""))
+                tq.transition(task, "dispatched",
+                             dispatch_node=node_name, dispatch_session=sid,
+                             dispatched_at=now_m)
+                dispatched_count += 1
+                running_map[node_name] = running_map.get(node_name, 0) + 1
+            else:
+                skipped_full += 1
+        except Exception as e:
+            print("[warn] 派发失败 %s: %s" % (task.get("task_id"), str(e)[:80]))
+            skipped_full += 1
+        finally:
+            node.close()
+
+    # ---- 8. 写回账本（--dry-run 跳过）----
+    if not args.dry_run:
+        tq.save_tasks(ledger, tasks)
+
+    # ---- 9. git commit ----
+    if args.push_sync in ("commit", "both") and not args.dry_run:
+        repo = tq.find_repo_root(task_dir)
+        if args.push_file:
+            tq.run_git(repo, ["add", args.push_file])
+            tq.run_git(repo, ["commit", "-m", "同步任务账本"])
+        else:
+            tq.git_commit(repo, "同步任务账本")
+
+    # ---- 10. 摘要 ----
+    print("派发 %d | 收结果 %d | 全满跳过 %d | 账本 %s"
+          % (dispatched_count, collected, skipped_full, os.path.basename(ledger)))
+    return 0
+
+
 # ============================================================ 入口
-def main(argv=None):
+def build_parser():
+    """构建 argparse 解析器（纯解析，不含业务逻辑）。"""
     ap = argparse.ArgumentParser(
         prog="patrol.py",
         description="opencode 会话巡检与中断恢复（本地 + 远程；429 按供应商规则恢复）")
@@ -1983,6 +2143,7 @@ def main(argv=None):
     g.add_argument("--init", action="store_true", help="首次初始化：生成本机配置（共用或项目级）")
     g.add_argument("--print-automation", action="store_true", help="生成 automation 任务规格（每角色一条 cron）")
     g.add_argument("--roles", action="store_true", help="查看角色（研发负责人 / 测试负责人）与范围")
+    g.add_argument("--push", action="store_true", help="进入派发模式（主节点→工作节点任务分发）")
     ap.add_argument("--config", default="", help="配置文件路径（默认 ~/.config/opencode-tdd/config.json）")
     ap.add_argument("--project", default="", help="项目目录（项目级安装/叠加项目配置）")
     ap.add_argument("--install-mode", choices=["shared", "project"], default="shared",
@@ -2001,6 +2162,16 @@ def main(argv=None):
     ap.add_argument("--switch-only", action="store_true", help="429 只换回退链模型，不在当前模型重试")
     ap.add_argument("--force", action="store_true", help="忽略恢复日志（允许对已派生会话再次处置）")
     ap.add_argument("--clear-cooldowns", action="store_true", help="清空冷却账本（配合 --cooldowns）")
+    # ---- --push 任务分发 ----
+    ap.add_argument("--push-file", default="", help="只派发单任务文件（可选；缺省用账本 tasks.json）")
+    ap.add_argument("--push-sync", choices=["none", "pull", "commit", "both"], default="both",
+                    help="git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit）")
+    ap.add_argument("--task-dir", default="", help="任务账本目录（默认 docs/tdd）")
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     opts = {
