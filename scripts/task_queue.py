@@ -405,15 +405,18 @@ def run_git(repo, args, git="git", timeout=None):
     """在 repo 目录执行 git 命令，返回 (rc, stdout, stderr)。
 
     git 为字符串：subprocess.run([git, "-C", repo] + args, check=False,
-    capture_output=True, text=True, timeout=timeout)。
+    capture_output=True, text=True, timeout=timeout)；超时返回 rc=124（不抛）。
     git 为 callable：调用 git(["-C", repo] + args) 并归一化结果（忽略 timeout）。
     """
     cmd = ["-C", repo] + list(args)
     if callable(git):
         return _normalize_result(git(cmd))
-    proc = subprocess.run([git] + cmd, check=False, capture_output=True, text=True,
-                          timeout=timeout)
-    return proc.returncode, proc.stdout, proc.stderr
+    try:
+        proc = subprocess.run([git] + cmd, check=False, capture_output=True, text=True,
+                              timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as e:
+        return 124, "", "git timeout: %s" % (e or "")
 
 
 def git_pull(repo, git="git"):

@@ -2354,6 +2354,37 @@ def test_self_upgrade_command():
     patrol._HERE = old_here
 
 
+# ============================================================ 45. run_git 超时不抛（自升级告警不中断）
+def test_run_git_timeout_warns():
+    section("45. git 超时（TimeoutExpired）→ rc=124 告警，不中断自升级")
+    from unittest import mock
+    import subprocess
+
+    class _Sub:
+        def __init__(self, rc, out, err):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def fake_run(cmd, check=False, capture_output=False, text=False, timeout=None):
+        if "fetch" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        return _Sub(0, "", "")
+
+    r = tempfile.mkdtemp()
+    os.makedirs(os.path.join(r, ".git"), exist_ok=True)
+    d = fresh_dir()
+    cfgp = write_cfg(d, make_cfg(d,
+                      self_upgrade={"check_on_run": True, "remote": "origin/main",
+                                    "interval_secs": 0, "auto_apply": True,
+                                    "fetch_timeout": 5}))
+    cfg = patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()))
+    old_here = patrol._HERE
+    patrol._HERE = os.path.join(r, "scripts")
+    with mock.patch.object(task_queue.subprocess, "run", side_effect=fake_run):
+        msg = patrol._self_upgrade_check(cfg, r)
+    patrol._HERE = old_here
+    check("超时返回告警而非异常", isinstance(msg, str) and "检查失败" in msg, msg)
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2408,6 +2439,7 @@ def main():
     test_self_improve_report()
     test_auto_self_upgrade_on_invoke()
     test_self_upgrade_command()
+    test_run_git_timeout_warns()
 
     srv.shutdown()
     print("\n" + "=" * 56)
