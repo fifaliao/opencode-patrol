@@ -1,5 +1,17 @@
 # Changelog — opencode-tdd
 
+## 1.7.0 — 2026-12-28（新需求 intake：git 提交 → 角色拆分/写用例 → 自动转派发任务）
+
+把「新需求 → 派发任务」的 intake 能力并入 `--push`（opt-in，`requirement_source.enabled`）：
+
+- **需求源 = git 提交**（用户明确）：提交信息（subject）匹配 `requirement_source.commit_pattern` 即视为需求变更，需求内容 = 该提交变更的文件（`git show --name-only`，`core.quotepath=off` 防中文路径转义）。已处理判定 = `<dir>/processed/<short>-<role>.json` 存在（用户选择移入 processed 子目录）。
+- **角色 intake 任务**：`dev_lead` → 任务拆分（产 `{"tasks":[...]}`）；`test_lead` → 用户场景 + 测试用例（产 `{"scenarios":[...],"test_cases":[...]}`，导入取 `test_cases`，`scenarios` 只作元数据不建任务）。产物由带 LLM 的 intake 会话写入 `<dir>/artifacts/<short>-<role>.json` 并 `git commit`（前缀 `INTAKE:<short>`）；脚本只做确定性扫描/建任务/导入/派发——**`patrol.py` 仍零 LLM**。
+- **产物自动转测试任务**（用户选择）：收结果时先 `git pull` 拿产物，确定性导入派生任务（可带 `depends_on`/`verify`/`owner_role`，打 `run_id=REQ-<short>` 追溯需求，等价 Orca 的 Run 命名空间）+ 写已处理标记（`git add`，随 `--push` 提交步骤一并 commit）。产物缺失/无效 → `record_worker_done(failed)` → 熔断未到回 `pending` 重试，不写标记。
+- **接入点**：`cmd_push` 步骤 3.5（git pull 后、pending_for 前建 intake 任务）；步骤 5 收结果时导入产物+写标记；步骤 9 提交时一并 `git add` 标记（旧固定 `add tasks.json` 在账本于 `docs/tdd` 时加不到文件——`git_commit` 增 `paths` 参数按仓库根相对路径提交，默认行为不变）。
+- **配置**：新增 `requirement_source` 块（`enabled=false` opt-in / `dir` / `commit_pattern` / `processed_subdir` / `max_commits`）；`build_default_config` / `config.example.json` 同步；`--role` 为空或 `--push-file` 单文件模式跳过 intake。
+- **平台修复**：`task_queue.run_git` 固定 `encoding="utf-8", errors="replace"`（原 `text=True` 在 Windows 按 GBK 解码 git 中文输出 → `UnicodeDecodeError`，扫描静默返回空）。
+- **验证**：全量 **431 通过 / 0 失败**；新增组 47（需求 intake：扫描/建任务/幂等/产物导入/run_id/标记/双角色/test_cases 自动转测试任务/产物缺失回 ready/未启用不参与）20 项 + `git_commit(paths=...)` 多路径断言 3 项。组 45 `fake_run` mock 补 `**kwargs`（`run_git` 签名演进不再崩）。
+
 ## 1.6.0 — 2026-12-27（技能自升级：调用技能时检查并自动升级）
 
 - **调用即检查**：每次调用技能（`patrol.py` 任意命令）时，间隔节流地检查技能仓库是否有新版本——工作树干净则自动 `git pull --ff-only` 升级；有未提交改动则跳过（不覆盖本地工作）；`git fetch` 失败只告警。默认开启（`self_upgrade.check_on_run=true`），`--no-self-upgrade-check` 临时跳过，`--self-upgrade` 手动强制（不受节流）。

@@ -29,6 +29,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1780,6 +1781,18 @@ def test_task_queue_git():
           < calls.index(["-C", "repo", "commit", "-m", "msg1"]))
 
     calls.clear()
+    task_queue.git_commit("repo", "msg2", git=fake_git, paths=["docs/tdd/tasks.json",
+                                                             "docs/requirements/processed/x.json"])
+    check("git_commit(paths) 逐个 add 指定路径",
+          ["-C", "repo", "add", "docs/tdd/tasks.json"] in calls
+          and ["-C", "repo", "add", "docs/requirements/processed/x.json"] in calls, calls)
+    check("git_commit(paths) 仍 commit",
+          ["-C", "repo", "commit", "-m", "msg2"] in calls, calls)
+    check("git_commit(paths) add 先于 commit",
+          calls.index(["-C", "repo", "add", "docs/tdd/tasks.json"])
+          < calls.index(["-C", "repo", "commit", "-m", "msg2"]))
+
+    calls.clear()
     task_queue.git_sync("repo", "both", git=fake_git)
     check("git_sync(both) 先 pull", calls[0] == ["-C", "repo", "pull", "--rebase"], calls)
     check("git_sync(both) 后 commit",
@@ -2364,7 +2377,9 @@ def test_run_git_timeout_warns():
         def __init__(self, rc, out, err):
             self.returncode, self.stdout, self.stderr = rc, out, err
 
-    def fake_run(cmd, check=False, capture_output=False, text=False, timeout=None):
+    # **kwargs 兜底：run_git 的子进程参数会随实现演进（如 text→encoding/errors），
+    # 这里只关心 fetch 超时，其余一律返回空成功结果。
+    def fake_run(cmd, check=False, capture_output=False, text=False, timeout=None, **kw):
         if "fetch" in cmd:
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
         return _Sub(0, "", "")
@@ -2451,6 +2466,207 @@ def test_push_role_scope_nodes():
     check("角色范围空 → 可派到任一点（B 空位多）", tx.get("dispatch_node") == "B", tx)
 
 
+# ============================================================ 47. 需求 intake（--push 内嵌）
+def _git_env():
+    env = dict(os.environ)
+    env["GIT_AUTHOR_NAME"] = "tdd"
+    env["GIT_AUTHOR_EMAIL"] = "tdd@local"
+    env["GIT_COMMITTER_NAME"] = "tdd"
+    env["GIT_COMMITTER_EMAIL"] = "tdd@local"
+    env["GIT_AUTHOR_DATE"] = "1700000000 +0000"
+    env["GIT_COMMITTER_DATE"] = "1700000000 +0000"
+    return env
+
+
+def _git(repo, *args):
+    subprocess.check_call(["git", "-C", repo] + list(args), env=_git_env(),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _req_repo(req_msg="需求：支持导出CSV", req_file="csv-export.md"):
+    """建临时 git 仓库：一个普通提交 + 一个需求提交。返回 (repo, 需求提交短哈希)。"""
+    repo = fresh_dir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "tdd@local")
+    _git(repo, "config", "user.name", "tdd")
+    req_dir = os.path.join(repo, "docs", "requirements")
+    os.makedirs(req_dir)
+    with open(os.path.join(req_dir, "seed.md"), "w", encoding="utf-8") as f:
+        f.write("# 初始化\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-q", "-m", "chore: 初始化")
+    with open(os.path.join(req_dir, req_file), "w", encoding="utf-8") as f:
+        f.write("# 需求内容\n支持导出CSV。\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-q", "-m", req_msg)
+    rc, out, _ = task_queue.run_git(repo, ["rev-parse", "HEAD"])
+    return repo, out.strip()[:8]
+
+
+def test_requirement_intake():
+    section("47. 需求 intake：git 提交读新需求 → 角色 intake 任务 → 产物导入派生任务")
+    STATE.reset()
+    repo, short = _req_repo()
+    task_dir = os.path.join(repo, "docs", "tdd")
+    os.makedirs(task_dir, exist_ok=True)
+    nodes = [{"name": "A", "scope": "remote", "base_url": "http://127.0.0.1:%d" % PORT,
+              "username": "opencode", "password": "x", "enabled": True, "concurrency_limit": 5}]
+    cfg = make_cfg(repo, nodes=nodes)
+    cfg["roles"] = {
+        "dev_lead": {"name": "研发", "scope": {"nodes": ["A"], "agents": [], "directories": []}},
+        "test_lead": {"name": "测试", "scope": {"nodes": ["A"], "agents": [], "directories": []}},
+    }
+    cfg["requirement_source"] = {"enabled": True, "dir": "docs/requirements",
+                                 "commit_pattern": "需求|feat\\(req\\)",
+                                 "processed_subdir": "processed", "max_commits": 20}
+
+    # 1) 扫描：普通提交不匹配，需求提交匹配且带文件
+    commits = task_queue.scan_requirement_commits(repo, cfg["requirement_source"]["commit_pattern"], 20)
+    check("扫描命中需求提交（忽略普通提交）", len(commits) == 1, commits)
+    check("需求提交列出变更文件",
+          commits and any(f.endswith("csv-export.md") for f in commits[0]["files"]),
+          commits[0]["files"] if commits else None)
+    check("提交信息与哈希可读",
+          commits and commits[0]["msg"].startswith("需求") and commits[0]["short"] == short,
+          commits[0]["msg"] if commits else None)
+
+    # 2) 第一轮 --push：建 intake 任务并派发到 dev_lead 节点
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir, "--push-sync", "none", "--role", "dev_lead"]))
+    tasks = task_queue.load_tasks(task_queue.ledger_path(task_dir))
+    it = [t for t in tasks if t.get("kind") == "intake"]
+    check("建 1 个 intake 任务（rc=0）", rc == 0 and len(it) == 1, (rc, tasks))
+    check("intake 归属 dev_lead 且已派发",
+          it and it[0]["owner_role"] == "dev_lead" and it[0]["status"] == "dispatched", it)
+    check("intake 记录需求元数据（提交/文件/产物路径）",
+          it and it[0]["intake"]["short"] == short
+          and any(f.endswith("csv-export.md") for f in it[0]["intake"]["files"])
+          and it[0]["intake"]["artifact"].endswith("%s-dev_lead.json" % short), it)
+    prompt = " ".join(a.get("text", "") for a in actions(STATE.log, "send_prompt"))
+    check("intake 指令含任务拆分职责与产物路径",
+          ("拆分" in prompt) and (short in prompt) and ("artifacts" in prompt), prompt[:200])
+
+    # 3) 幂等：同提交+角色不重复建任务
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir, "--push-sync", "none", "--role", "dev_lead"]))
+    tasks2 = task_queue.load_tasks(task_queue.ledger_path(task_dir))
+    check("intake 幂等：已存在不重复建任务", len([t for t in tasks2 if t.get("kind") == "intake"]) == 1, tasks2)
+
+    # 4) 产物就绪 + 会话成功 → 导入派生任务 + 写已处理标记
+    sid = it[0]["dispatch_session"]
+    STATE.reset()
+    STATE.sessions = [mk(sid, "[需求] 支持导出CSV", "succeeded", AXON_DEEPSEEK, updated=OLD)]
+    art_rel = it[0]["intake"]["artifact"]
+    art_abs = os.path.join(repo, art_rel)
+    os.makedirs(os.path.dirname(art_abs), exist_ok=True)
+    with open(art_abs, "w", encoding="utf-8") as f:
+        json.dump({"tasks": [
+            {"task_id": "DEV-1", "title": "导出CSV-测试", "prompt": "写测试",
+             "owner_role": "test_lead"},
+            {"task_id": "DEV-2", "title": "导出CSV-实现", "prompt": "实现",
+             "owner_role": "dev_lead", "depends_on": ["DEV-1"]},
+        ]}, f, ensure_ascii=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir, "--push-sync", "none", "--role", "dev_lead"]))
+    tasks3 = task_queue.load_tasks(task_queue.ledger_path(task_dir))
+    ids3 = [t.get("task_id") for t in tasks3]
+    check("产物导入派生任务进账本", "DEV-1" in ids3 and "DEV-2" in ids3, ids3)
+    check("派生任务打 run_id 追溯需求", any(
+        t.get("task_id") == "DEV-2" and t.get("run_id") == "REQ-%s" % short for t in tasks3), tasks3)
+    mi = [t for t in tasks3 if t.get("kind") == "intake"][0]
+    check("intake 任务 done", mi["status"] == "done", mi["status"])
+    mk_rel = os.path.join("docs", "requirements", "processed", "%s-dev_lead.json" % short)
+    check("写已处理标记文件", os.path.exists(os.path.join(repo, mk_rel)), mk_rel)
+
+    # 5) 已标记需求不再建 intake
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir, "--push-sync", "none", "--role", "dev_lead"]))
+    tasks4 = task_queue.load_tasks(task_queue.ledger_path(task_dir))
+    check("已标记需求不重复建 intake",
+          len([t for t in tasks4 if t.get("kind") == "intake"]) == 1
+          and "DEV-1" in [t.get("task_id") for t in tasks4]
+          and "DEV-2" in [t.get("task_id") for t in tasks4], tasks4)
+
+    # 6) test_lead 角色：产物含用户场景+测试用例 → 自动转测试任务
+    repo2, short2 = _req_repo(req_msg="需求：新增退款流程", req_file="refund-flow.md")
+    task_dir2 = os.path.join(repo2, "docs", "tdd")
+    os.makedirs(task_dir2, exist_ok=True)
+    cfg2 = make_cfg(repo2, nodes=nodes)
+    cfg2["roles"] = cfg["roles"]
+    cfg2["requirement_source"] = dict(cfg["requirement_source"])
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg2), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir2, "--push-sync", "none", "--role", "test_lead"]))
+    t2 = task_queue.load_tasks(task_queue.ledger_path(task_dir2))
+    i2 = [t for t in t2 if t.get("kind") == "intake"][0]
+    prompt2 = " ".join(a.get("text", "") for a in actions(STATE.log, "send_prompt"))
+    check("test_lead intake 指令含用户场景与测试用例",
+          ("用户场景" in prompt2) and ("测试用例" in prompt2), prompt2[:200])
+    check("test_lead intake 归属 test_lead", i2["owner_role"] == "test_lead", i2["owner_role"])
+    sid2 = i2["dispatch_session"]
+    STATE.reset()
+    STATE.sessions = [mk(sid2, "退款流程测试", "succeeded", AXON_DEEPSEEK, updated=OLD)]
+    art2 = os.path.join(repo2, i2["intake"]["artifact"])
+    os.makedirs(os.path.dirname(art2), exist_ok=True)
+    with open(art2, "w", encoding="utf-8") as f:
+        json.dump({"scenarios": [{"id": "S1", "title": "用户退款成功", "steps": ["…"], "expected": "…"}],
+                   "test_cases": [{"task_id": "TST-1", "title": "退款流程-测试", "prompt": "跑退款场景",
+                                   "owner_role": "test_lead"}]}, f, ensure_ascii=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg2), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir2, "--push-sync", "none", "--role", "test_lead"]))
+    t5 = task_queue.load_tasks(task_queue.ledger_path(task_dir2))
+    check("test_cases 自动转成测试任务", "TST-1" in [t.get("task_id") for t in t5], t5)
+    mk2 = os.path.join(repo2, "docs", "requirements", "processed", "%s-test_lead.json" % short2)
+    check("test_lead 已处理标记写入", os.path.exists(mk2), mk2)
+
+    # 7) 产物缺失 → intake 视为没能干完，回 ready 重试（不写标记）
+    repo3, short3 = _req_repo(req_msg="需求：导出失败重试", req_file="retry.md")
+    task_dir3 = os.path.join(repo3, "docs", "tdd")
+    os.makedirs(task_dir3, exist_ok=True)
+    cfg3 = make_cfg(repo3, nodes=nodes)
+    cfg3["roles"] = cfg["roles"]
+    cfg3["requirement_source"] = dict(cfg["requirement_source"])
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg3), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir3, "--push-sync", "none", "--role", "dev_lead"]))
+    i3 = [t for t in task_queue.load_tasks(task_queue.ledger_path(task_dir3)) if t.get("kind") == "intake"][0]
+    STATE.reset()
+    STATE.sessions = [mk(i3["dispatch_session"], "导出失败重试", "succeeded", AXON_DEEPSEEK, updated=OLD)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg3), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir3, "--push-sync", "none", "--role", "dev_lead"]))
+    i3b = [t for t in task_queue.load_tasks(task_queue.ledger_path(task_dir3)) if t.get("kind") == "intake"][0]
+    check("产物缺失 → intake 回 ready（下轮重试）", i3b["status"] == "pending", i3b["status"])
+    check("产物缺失 → 不写已处理标记",
+          not os.path.exists(os.path.join(repo3, "docs", "requirements", "processed",
+                                          "%s-dev_lead.json" % short3)), i3b)
+
+    # 8) requirement_source 未启用 → 不建 intake
+    repo4, _short4 = _req_repo(req_msg="需求：禁用场景", req_file="disabled.md")
+    task_dir4 = os.path.join(repo4, "docs", "tdd")
+    os.makedirs(task_dir4, exist_ok=True)
+    cfg4 = make_cfg(repo4, nodes=nodes)
+    cfg4["roles"] = cfg["roles"]
+    cfg4["requirement_source"] = {"enabled": False, "dir": "docs/requirements",
+                                  "commit_pattern": "需求", "processed_subdir": "processed",
+                                  "max_commits": 20}
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg4), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir4, "--push-sync", "none", "--role", "dev_lead"]))
+    check("requirement_source 未启用 → 不建 intake",
+          not [t for t in task_queue.load_tasks(task_queue.ledger_path(task_dir4))
+               if t.get("kind") == "intake"], "未启用时不应有 intake 任务")
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2507,6 +2723,7 @@ def main():
     test_self_upgrade_command()
     test_run_git_timeout_warns()
     test_push_role_scope_nodes()
+    test_requirement_intake()
 
     srv.shutdown()
     print("\n" + "=" * 56)

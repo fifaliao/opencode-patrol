@@ -1,9 +1,9 @@
 ---
 name: opencode-tdd
-version: 1.6.0
+version: 1.7.0
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
-description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
+description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复；从 git 提交读新需求（intake），由角色会话拆分/写用例后自动转成派发任务。"
 description_en: "Patrol local & remote opencode sessions and auto-recover interrupted tasks, and dispatch tasks from the main node to worker nodes; on 429/rate-limit, recover per-vendor rules either in-place or by switching to a fallback-chain model."
 description: 巡检本地/远程 opencode 会话并恢复中断任务，并可由主节点向工作节点分派任务。触发词：巡检、会话巡检、opencode 巡检、恢复中断、断点续做、中断恢复、429 恢复、限流恢复、换模型恢复、fallback 恢复、本地 opencode、远程 opencode、patrol、recover、派发、任务分发、push。
 agent_created: true
@@ -48,6 +48,7 @@ usageExamples:
 | git 同步模式 | `--push-sync {none,pull,commit,both}` | git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit） |
 | 账本目录 | `--task-dir <dir>` | 任务账本目录（默认 docs/tdd） |
 | 拆解导入 | `--decompose <spec.json>` | 从 JSON 规格导入任务（LLM 拆解产物，可带 `depends_on`） |
+| 需求 intake | 自动（`--push` 内嵌，`requirement_source.enabled`） | git 提交读新需求 → 建 intake 任务 → 产物导入派生任务（见「需求 intake」节） |
 | 自我完善 | `--self-improve [--report-file <path>]` | 基于运行日志生成自我完善报告（只读，不改配置） |
 | 技能自升级 | `--self-upgrade` | 手动检查技能仓库是否有新版本并自动 `--ff-only` 升级（不受间隔节流） |
 | 跳过自升级 | `--no-self-upgrade-check` | 本次调用跳过「调用即检查新版本」（默认每次调用自动检查） |
@@ -79,6 +80,9 @@ usageExamples:
 | `verify` | object | **内容级验证条件**（可选）：`{assert_contains: [...], assert_absent: [...]}`；收结果时经 HTTP 读会话消息校验 |
 | `verification` | object | 验证结果（succeeded 且带 `verify` 时写入）：`{ok, details, at}` |
 | `depends_on` | array | 任务依赖（可选）：`["T1", ...]`；`push_dependency_gating=true` 时未满足依赖的 `pending` 不派发 |
+| `kind` | string | 任务类别（可选）：`intake` = 需求 intake 任务（产物收结果时导入派生任务）；缺省为普通派发任务 |
+| `intake` | object | intake 元数据：`{commit, short, msg, files, role, artifact, dir, processed_subdir}` |
+| `run_id` | string | 需求追溯（intake 派生的任务打 `run_id=REQ-<short>`，等价 Orca 的 Run 命名空间，一个需求的产物可整组管理） |
 | `dispatch_node` | string | 当前派发到的工作节点名（顶层冗余，兼容旧账本） |
 | `dispatch_session` | string | 当前派发创建的 opencode 会话 id（顶层冗余，兼容旧账本） |
 | `dispatched_at` | string | 当前派发时间（ISO 8601） |
@@ -292,6 +296,11 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `push_requeue_on_failed` | `true` | `--push` 收结果遇 `failed`（没能干完）时，是否回 `pending` 下一轮重派（熔断未到）。默认 `true`；设 `false` 则失败即终态（不重试）。 |
 | `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径）。关闭则只发原 `prompt`。 |
 | `push_dependency_gating` | `false` | `--push` 是否启用**依赖门控**：`pending` 任务仅当 `depends_on` 全部 `done` 才派发（拆解后的拓扑排序）。默认关闭 = 不依赖过滤（保持既有行为）。 |
+| `requirement_source.enabled` | `false` | 需求 intake 开关（opt-in）。默认关闭 = `--push` 不扫 git 提交、行为不变。 |
+| `requirement_source.dir` | `docs/requirements` | 需求目录：需求提交的产物/已处理标记都放这里（`<dir>/artifacts/`、`<dir>/processed/`）。 |
+| `requirement_source.commit_pattern` | `需求\|feat\\\\(req\\\\)\|requirement` | 提交信息（subject）匹配即视为需求变更（`re.search`）。 |
+| `requirement_source.processed_subdir` | `processed` | 已处理标记子目录（相对 `dir`）。 |
+| `requirement_source.max_commits` | `50` | 扫描的提交历史条数上限。 |
 
 ### 角色 `roles`
 
@@ -321,6 +330,22 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 `--print-automation` 按 `roles` 生成任务、按 `schedule` 生成 cron；`--schedule` 可临时覆盖。`mode`（`patrol`/`push`/`both`）决定 cron 是只恢复、只派发还是先恢复再派发；`push_task_dir` 为 `--push` 的账本目录（默认 `docs/tdd`）。`--automation-mode` / `--push-task-dir` 可临时覆盖。
 
 > **超时与预算**：自动化任务的 `timeout`（`--print-automation` 默认 `10 minutes`）必须**大于** `patrol.resume_budget_secs`（默认 300s）+ 每节点探测开销，否则任务会在预算内仍被超时杀掉。整轮预算由脚本内部强制——到点即停，绝不拖过自动化 `timeout`；节点过多时由 `per_node_budget_secs` 保证每个节点每轮都分到时间（不会让单节点饿死其它节点）。
+
+### 需求 intake `requirement_source`
+
+```json
+"requirement_source": {"enabled": false, "dir": "docs/requirements",
+                       "commit_pattern": "需求|feat\\(req\\)|requirement",
+                       "processed_subdir": "processed", "max_commits": 50}
+```
+
+`--push` 内嵌的**新需求 intake**：需求源是 git 提交——提交信息（subject）匹配 `commit_pattern`（`re.search`；非法正则退化为子串匹配）即视为**需求变更**，需求内容 = 该提交变更的文件（`git show --name-only`）。`enabled=false`（默认）完全不参与，`--push` 行为不变；启用后需 `--role`（按角色分流），`--push-file` 单文件模式跳过 intake。
+
+- **角色分工**：`dev_lead` intake 会话做**任务拆分**（产物 `{"tasks":[...]}`）；`test_lead` intake 会话写**用户场景 + 测试用例**（产物 `{"scenarios":[...],"test_cases":[...]}`，导入取 `test_cases`，`scenarios` 只作元数据不建任务）。
+- **幂等**：intake 任务 `task_id = "INTAKE-<short>-<role>"`；已处理判定为 `<dir>/<processed_subdir>/<short>-<role>.json` 存在。同一需求+角色只处理一次。
+- **产物与派发**：intake 任务 `kind="intake"` 带 `intake={commit,short,msg,files,role,artifact,dir,processed_subdir}`，`workdir=repo`（worker 需在仓库内读文件 + 写产物 + git 提交）。产物由带 LLM 的 intake 会话写入 `<dir>/artifacts/<short>-<role>.json` 并 `git commit`（提交信息前缀 `INTAKE:<short>`）；`--push` 收结果时先 `git pull` 拿到产物，确定性导入派生任务（打 `run_id=REQ-<short>` 追溯需求）+ 写已处理标记（`git add`，随 `--push` 提交步骤一并 commit）。产物缺失/无效 → 视「没能干完」：`record_worker_done(failed)` → 熔断未到回 `pending` 重试，不写标记。
+- **派生任务**：与 `--decompose` 导入同构（可带 `depends_on`、`verify`、`owner_role`），已存在 `task_id` 幂等跳过；本轮 `pending` 列表在收结果前已取，派生任务**下一轮**才派发（先收后派语义）。
+- `patrol.py` 本身**零 LLM**：拆解/写用例由带 LLM 的 intake 会话完成，脚本只做确定性的 git 扫描、建任务与导入派发。
 
 ### 技能自升级 `self_upgrade`
 

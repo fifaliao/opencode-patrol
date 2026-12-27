@@ -120,6 +120,14 @@
     "mode": "both",
     "push_task_dir": ""
   },
+  "requirement_source": {
+    "_说明": "新需求 intake（并入 --push，需 --role）：需求源 = git 提交——提交信息匹配 commit_pattern 即视为需求变更，需求内容 = 该提交变更的文件。enabled=false 默认关闭（--push 行为不变）。启用后 dev_lead intake 会话做任务拆分（产物 {\"tasks\":[...]}），test_lead 写用户场景+测试用例（产物 {\"scenarios\":[...],\"test_cases\":[...]}）；产物写 <dir>/artifacts/<short>-<role>.json 并由会话 git commit，--push 收结果时导入派生任务 + 写已处理标记 <dir>/processed/<short>-<role>.json。patrol.py 本身零 LLM。",
+    "enabled": false,
+    "dir": "docs/requirements",
+    "commit_pattern": "需求|feat\\(req\\)|requirement",
+    "processed_subdir": "processed",
+    "max_commits": 50
+  },
   "self_upgrade": {
     "_说明": "每次调用技能时检查是否有新版本（interval_secs 内只查一次），本地干净则自动 git pull --ff-only 升级。check_on_run=false 关闭；--no-self-upgrade-check 临时跳过；--self-upgrade 手动强制检查。",
     "check_on_run": true,

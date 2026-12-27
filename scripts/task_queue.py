@@ -34,6 +34,7 @@ task_queue.py — 主节点→工作节点任务分发（--push）的账本读�
 
 import json
 import os
+import re
 import subprocess
 
 DEFAULT_TASK_DIR = "docs/tdd"
@@ -108,13 +109,20 @@ def load_tasks(path):
 
 def save_tasks(path, tasks):
     """原子写账本：tmp + '.' + pid → os.replace；UTF-8、ensure_ascii=False、indent=2。"""
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp." + str(os.getpid())
+    _atomic_write_json(path, tasks)
+
+
+def _atomic_write_json(path, obj):
+    """原子写 JSON：tmp + '.' + pid → os.replace；UTF-8、ensure_ascii=False、indent=2。
+
+    save_tasks（账本）与 write_intake_marker（已处理标记）共用，保证同一写盘语义。
+    """
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(parent, os.path.basename(path) + ".tmp." + str(os.getpid()))
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(tasks, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, os.path.abspath(path))
 
 
 # ============================================================ 状态机与查询
@@ -412,8 +420,11 @@ def run_git(repo, args, git="git", timeout=None):
     if callable(git):
         return _normalize_result(git(cmd))
     try:
-        proc = subprocess.run([git] + cmd, check=False, capture_output=True, text=True,
-                              timeout=timeout)
+        # 固定 UTF-8 解码：git 输出（中文提交信息/路径）在 Windows 默认按 locale（GBK）
+        # 解码会 UnicodeDecodeError，扫描需求提交会静默返回空。errors="replace" 兜底，
+        # 避免单次不可解码字节毁掉整轮。
+        proc = subprocess.run([git] + cmd, check=False, capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired as e:
         return 124, "", "git timeout: %s" % (e or "")
@@ -424,11 +435,12 @@ def git_pull(repo, git="git"):
     return run_git(repo, ["pull", "--rebase"], git=git)
 
 
-def git_commit(repo, msg, git="git"):
-    """git add tasks.json 后 git commit -m msg。"""
-    add_rc, add_out, add_err = run_git(repo, ["add", "tasks.json"], git=git)
-    if add_rc != 0:
-        return add_rc, add_out, add_err
+def git_commit(repo, msg, git="git", paths=None):
+    """git add <paths>（默认 ["tasks.json"]）后 git commit -m msg。"""
+    for p in (paths or ["tasks.json"]):
+        rc, out, err = run_git(repo, ["add", p], git=git)
+        if rc != 0:
+            return rc, out, err
     return run_git(repo, ["commit", "-m", msg], git=git)
 
 
@@ -446,3 +458,85 @@ def git_sync(repo, mode, git="git"):
             return pull_res
         return git_commit(repo, _SYNC_COMMIT_MSG, git=git)
     raise ValueError("未知 git_sync 模式: %r（应为 none/pull/commit/both）" % (mode,))
+
+
+# ============================================================ 需求 intake（git 提交源）
+def scan_requirement_commits(repo, pattern="需求", max_commits=50, git="git"):
+    """扫描 git 提交历史，返回需求变更提交（新→旧）：[{commit, short, msg, files}]。
+
+    判定：提交信息（subject）匹配 pattern（re.search；pattern 非法时退化为子串
+    匹配）。files 为该提交变更的文件相对路径（git show --name-only）。无 .git /
+    git 失败 → []。
+    """
+    try:
+        n = max(1, int(max_commits or 50))
+    except Exception:
+        n = 50
+    rc, out, _err = run_git(repo, ["log", "-n", str(n), "--format=%H%x1f%s%x1e"], git=git)
+    if rc != 0:
+        return []
+    rows = []
+    for chunk in (out or "").split("\x1e"):
+        chunk = (chunk or "").strip("\n").strip()
+        if not chunk:
+            continue
+        parts = chunk.split("\x1f")
+        commit = (parts[0] or "").strip()
+        msg = (parts[1] if len(parts) > 1 else "").strip()
+        if not commit:
+            continue
+        matched = True
+        if pattern:
+            try:
+                matched = bool(re.search(pattern, msg))
+            except re.error:
+                matched = (pattern in msg)
+        if not matched:
+            continue
+        files = []
+        rc2, out2, _e2 = run_git(repo, ["-c", "core.quotepath=off", "show",
+                                        "--name-only", "--format=", commit], git=git)
+        if rc2 == 0:
+            files = [ln.strip() for ln in (out2 or "").splitlines() if ln.strip()]
+        rows.append({"commit": commit, "short": commit[:8], "msg": msg, "files": files})
+    return rows
+
+
+def intake_marker_rel_path(req_dir, processed_subdir, commit_short, role):
+    """已处理标记文件相对路径：<req_dir>/<processed_subdir>/<short>-<role>.json（正斜杠）。"""
+    return "%s/%s/%s-%s.json" % (str(req_dir).strip("/"),
+                                 (processed_subdir or "processed").strip("/"),
+                                 commit_short, role)
+
+
+def read_intake_markers(repo, req_dir, processed_subdir="processed"):
+    """读已处理标记，返回 {(commit_short, role): marker_dict}；缺失/损坏忽略该文件。"""
+    sub = (processed_subdir or "processed").strip("/")
+    d = os.path.join(repo, str(req_dir).strip("/"), sub)
+    out = {}
+    if not os.path.isdir(d):
+        return out
+    for name in os.listdir(d):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name), "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception:
+            continue
+        if isinstance(m, dict) and m.get("short") and m.get("role"):
+            out[(str(m["short"]), str(m["role"]))] = m
+    return out
+
+
+def write_intake_marker(repo, req_dir, processed_subdir, marker, git="git"):
+    """写一个已处理标记（原子写），并 git add 该文件（提交由 --push 统一做）。返回相对路径。"""
+    rel = intake_marker_rel_path(req_dir, processed_subdir, marker.get("short"), marker.get("role"))
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _atomic_write_json(path, marker)
+    try:
+        run_git(repo, ["add", rel], git=git)
+    except Exception:
+        pass
+    return rel

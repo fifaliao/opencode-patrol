@@ -509,6 +509,8 @@ class Config:
         self.install_mode = raw.get("install_mode") or "shared"
         self.project_root = raw.get("project_root") or ""
         self.automation = raw.get("automation") or {}
+        # 需求 intake（--push 内嵌）：从 git 提交读新需求
+        self.requirement_source = raw.get("requirement_source") or {}
         # workbuddy 任务账本自动发现（tdd-orchestrator 系列）
         self.workbuddy = raw.get("workbuddy") or {}
         # 任务账本目录（--push 用）
@@ -1883,6 +1885,13 @@ def build_default_config(install_mode, project_dir):
             "mode": "both",
             "push_task_dir": "",
         },
+        "requirement_source": {
+            "enabled": False,
+            "dir": "docs/requirements",
+            "commit_pattern": "需求|feat\\(req\\)|requirement",
+            "processed_subdir": "processed",
+            "max_commits": 50,
+        },
         "self_upgrade": {
             "check_on_run": True,
             "remote": "origin/main",
@@ -2182,12 +2191,161 @@ def cmd_decompose(cfg, args):
     return 0
 
 
+# ============================================================ 需求 intake（--push 内嵌）
+def _intake_prompt(req, role, artifact_rel):
+    """拼 intake 会话指令：读本角色职责 + 需求文件 + 产物路径与格式。
+
+    dev_lead → 任务拆分（产 {"tasks":[...]}）；test_lead → 用户场景+测试用例
+    （产 {"scenarios":[...],"test_cases":[...]}）。产物由带 LLM 的会话写出并
+    git 提交，--push 收结果时确定性导入（本函数不内置模型调用）。
+    """
+    files = (req.get("files") or [])[:30]
+    flines = "\n".join("- " + f for f in files) or "-（提交未列出文件，请从提交信息判断）"
+    is_dev = str(role).startswith("dev")
+    if is_dev:
+        what = "把需求拆分为可派发的子任务（任务拆分）"
+        fmt = ('格式：{"tasks":[{"task_id","title","prompt","owner_role":"dev_lead",'
+               '"depends_on":[...]}]}')
+    else:
+        what = "编写用户场景与测试用例（先场景后用例）"
+        fmt = ('格式：{"scenarios":[{"id","title","steps","expected"}],"test_cases":'
+               '[{"task_id","title","prompt","owner_role":"test_lead","depends_on":[...]}]}')
+    return "\n".join([
+        "你是 opencode-tdd 的 %s（%s）。检测到需求变更提交，请完成本角色 intake 工作。"
+        % (role, "研发负责人" if is_dev else "测试负责人"),
+        "提交信息：%s" % (req.get("msg") or ""),
+        "提交涉及文件（需求内容以此为准）：",
+        flines,
+        "",
+        "职责：%s。" % what,
+        "把产物写入仓库内路径 %s（相对仓库根），%s" % (artifact_rel, fmt),
+        "写完后 git add 该文件并 git commit（提交信息前缀 INTAKE:%s）。" % (req.get("short") or ""),
+        "不要修改其它文件、不要运行测试或改动业务代码。",
+    ])
+
+
+def _intake_create(cfg, args, repo, tasks):
+    """从 git 提交扫描新需求，为本角色建 intake 任务（幂等）。返回新建任务数。
+
+    需求源 = requirement_source.dir 所在仓库的提交历史；提交信息匹配
+    commit_pattern 即视为需求变更，需求内容 = 该提交变更的文件。已处理需求
+    有 <dir>/processed/<short>-<role>.json 标记，跳过。intake 任务走常规
+    状态机（pending→dispatched→done），产物在收结果时导入派生任务。
+    """
+    rs = cfg.requirement_source or {}
+    role = args.role
+    if not role or not rs.get("enabled"):
+        return 0
+    req_dir = rs.get("dir") or "docs/requirements"
+    sub = rs.get("processed_subdir") or "processed"
+    pattern = rs.get("commit_pattern") or "需求"
+    maxc = rs.get("max_commits") or 50
+    existing = {t.get("task_id") for t in tasks}
+    markers = tq.read_intake_markers(repo, req_dir, sub)
+    created = 0
+    for req in tq.scan_requirement_commits(repo, pattern, maxc):
+        key = (req["short"], role)
+        if key in markers:
+            continue
+        tid = "INTAKE-%s-%s" % (req["short"], role)
+        if tid in existing:
+            continue
+        artifact = "%s/artifacts/%s-%s.json" % (str(req_dir).strip("/"), req["short"], role)
+        t = tq.new_task(tid, "[需求] %s" % (req.get("msg") or req["short"])[:80],
+                        _intake_prompt(req, role, artifact),
+                        workdir=repo, agent=None, model=None, stage=None,
+                        owner_role=role)
+        t["kind"] = "intake"
+        t["intake"] = {
+            "commit": req.get("commit"), "short": req["short"],
+            "msg": req.get("msg"), "files": req.get("files") or [],
+            "role": role, "artifact": artifact,
+            "dir": req_dir, "processed_subdir": sub,
+        }
+        tasks.append(t)
+        existing.add(tid)
+        created += 1
+        print("  [intake] 新需求 %s（%s）→ 建 %s 待派发" % (req["short"], role, tid))
+    return created
+
+
+def _intake_import(task, repo):
+    """读 intake 产物 JSON，返回 (ok, entries, err)；entries 为可导入任务条目。
+
+    产物由 worker 会话写入并 git 提交（--push 先 pull），此处只做确定性读取。
+    """
+    meta = task.get("intake") or {}
+    art_rel = meta.get("artifact") or ""
+    if not art_rel:
+        return False, [], "缺产物路径"
+    path = os.path.join(repo, art_rel)
+    if not os.path.exists(path):
+        return False, [], "产物不存在: %s" % art_rel
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return False, [], "产物解析失败: %s" % e
+    if isinstance(data, dict):
+        entries = data.get("test_cases") or data.get("tasks") or []
+    elif isinstance(data, list):
+        entries = data
+    else:
+        entries = []
+    entries = [e for e in entries if isinstance(e, dict) and (e.get("task_id") or e.get("id"))]
+    if not entries:
+        return False, [], "产物无有效任务条目"
+    return True, entries, ""
+
+
+def _intake_add_tasks(tasks, entries, default_owner, run_id=""):
+    """把 intake 产物条目加成账本任务（幂等：已存在 task_id 跳过）。返回新增 task_id 列表。"""
+    existing = {t.get("task_id") for t in tasks}
+    added = []
+    for e in entries:
+        tid = e.get("task_id") or e.get("id")
+        if not tid or tid in existing:
+            continue
+        t = tq.new_task(tid, e.get("title") or tid, e.get("prompt") or "",
+                        workdir=e.get("workdir"), agent=e.get("agent"),
+                        model=e.get("model"), stage=e.get("stage"),
+                        owner_role=e.get("owner_role") or default_owner)
+        if e.get("depends_on"):
+            t["depends_on"] = e["depends_on"]
+        if e.get("verify"):
+            t["verify"] = e["verify"]
+        if run_id:
+            t["run_id"] = run_id
+        tasks.append(t)
+        existing.add(tid)
+        added.append(tid)
+    return added
+
+
+def _intake_write_marker(task, repo, cfg, now_m, imported_ids):
+    """写已处理标记（原子）+ git add。返回相对路径（供 --push 提交步骤一并 commit）。"""
+    meta = task.get("intake") or {}
+    rs = cfg.requirement_source or {}
+    marker = {
+        "commit": meta.get("commit"), "short": meta.get("short"),
+        "role": meta.get("role"), "msg": meta.get("msg"),
+        "files": meta.get("files") or [], "artifact": meta.get("artifact"),
+        "imported": imported_ids or [], "task_id": task.get("task_id"),
+        "processed_at": now_m,
+    }
+    return tq.write_intake_marker(repo, meta.get("dir") or rs.get("dir") or "docs/requirements",
+                                  meta.get("processed_subdir") or rs.get("processed_subdir") or "processed",
+                                  marker)
+
+
 def cmd_push(cfg, args):
     """主节点→工作节点任务分发。
 
     1. 定位账本目录（--task-dir > cfg.task_dir > "docs/tdd"）
     2. 按 push_sync 模式 git pull（失败仅告警）
     3. 加载任务账本（--push-file 给定时只读该文件）
+    3.5 需求 intake（requirement_source.enabled）：git 提交读新需求 → 为本角色建
+        intake 任务（pending→dispatched→done；产物在收结果时导入派生任务）
     4. pending_for(按 --role 过滤)——收结果之前先取，失败回 ready 的任务下一轮再派
     5. 先收结果：dispatched 任务 → get_session 查 outcome → record_worker_done
        （按 dispatch_id 幂等，恰好一次）；failed 且配置允许时按熔断次数回 ready
@@ -2220,6 +2378,16 @@ def cmd_push(cfg, args):
         ledger = tq.ledger_path(task_dir)
     tasks = tq.load_tasks(ledger)
 
+    # ---- 3.5 需求 intake：从 git 提交读新需求 → 为本角色建 intake 任务 ----
+    # 需求源 = git 提交（提交信息匹配 requirement_source.commit_pattern；需求内容
+    # = 该提交变更的文件）。已处理需求有 <dir>/processed/<short>-<role>.json 标记。
+    # intake 任务走常规状态机（pending→dispatched→done），产物在收结果时导入派生任务。
+    intake_created = 0
+    if (cfg.requirement_source or {}).get("enabled") and args.role and not args.push_file:
+        intake_created = _intake_create(cfg, args, repo, tasks)
+        if intake_created:
+            print("[intake] 本轮从 git 读到 %d 个新需求，已建 intake 任务" % intake_created)
+
     # ---- 4. pending 任务（按 --role 过滤）----
     # 收结果之前先取 pending：本轮失败回 ready 的任务不在本列表，下一轮再派
     # （借 Orca「回 ready，由协调者决定」，避免失败任务同轮立刻抢槽位重试）。
@@ -2233,6 +2401,7 @@ def cmd_push(cfg, args):
     # 另一位 master 先落定，都不会重复计数或覆盖已有终局报告。
     collected = 0
     requeued = 0
+    intake_marker_paths = []   # 本轮新写的已处理标记（提交步骤一并 git commit）
     push_max_attempts = int(cfg.patrol.get("push_max_attempts") or 3)
     push_requeue_on_failed = bool(cfg.patrol.get("push_requeue_on_failed", True))
     for task in tq.dispatched_for(tasks):
@@ -2255,8 +2424,31 @@ def cmd_push(cfg, args):
             summary = "%s「%s」outcome=%s" % (
                 node_name, (sess.get("title") or "")[:40], outcome or "?")
             if outcome in ("succeeded", "completed"):
-                # 干完了（结果不佳也写进 summary，不当失败）
-                if tq.record_worker_done(task, did, outcome, summary=summary, now_ms=now_m):
+                if task.get("kind") == "intake":
+                    # 需求 intake 产物导入：成功 → 派生任务进账本（run_id 追溯需求）
+                    # + 写已处理标记；产物缺失/无效 → 视「没能干完」回 ready 重试。
+                    ok, entries, ierr = _intake_import(task, repo)
+                    if ok:
+                        ids = _intake_add_tasks(tasks, entries, task.get("owner_role"),
+                                                "REQ-%s" % ((task.get("intake") or {}).get("short") or ""))
+                        intake_marker_paths.append(_intake_write_marker(task, repo, cfg, now_m, ids))
+                        if tq.record_worker_done(task, did, outcome,
+                                                 summary=summary + "；intake 导入 %d 个任务" % len(ids),
+                                                 now_ms=now_m):
+                            collected += 1
+                            print("  [intake] %s 完成：导入 %d 个任务，需求已标记处理"
+                                  % (task.get("task_id"), len(ids)))
+                    elif tq.record_worker_done(task, did, "failed",
+                                               summary="intake 产物无效: %s" % ierr,
+                                               now_ms=now_m):
+                        collected += 1
+                        print("  [intake] %s 产物无效: %s" % (task.get("task_id"), ierr))
+                        if (push_requeue_on_failed
+                                and int(task.get("attempts") or 0) < push_max_attempts):
+                            tq.requeue(task, reason="intake 产物无效: %s" % ierr, now_ms=now_m)
+                            requeued += 1
+                elif tq.record_worker_done(task, did, outcome, summary=summary, now_ms=now_m):
+                    # 干完了（结果不佳也写进 summary，不当失败）
                     collected += 1
                     if task.get("verify"):
                         vok, vdet, _vtext = _verify_task(task, cc, sid)
@@ -2394,7 +2586,15 @@ def cmd_push(cfg, args):
             tq.run_git(repo, ["add", args.push_file])
             tq.run_git(repo, ["commit", "-m", "同步任务账本"])
         else:
-            tq.git_commit(repo, "同步任务账本")
+            # 账本按相对仓库根的路径提交（旧实现固定 add tasks.json，账本在 docs/tdd 时
+            # 提交失败）；本轮 intake 已处理标记一并提交。账本可能是相对路径（--task-dir
+            # 传相对路径），统一转绝对再求 repo 相对路径，避免 relpath 从 CWD 错算。
+            _ledger_abs = os.path.abspath(ledger)
+            _repo_abs = os.path.abspath(repo) if repo else os.getcwd()
+            _paths = [os.path.relpath(_ledger_abs, _repo_abs).replace(os.sep, "/")]
+            if intake_marker_paths:
+                _paths += intake_marker_paths
+            tq.git_commit(repo, "同步任务账本", paths=_paths)
 
     # ---- 10. 摘要 ----
     print("派发 %d | 收结果 %d | 跳过 %d | 回 ready %d | 账本 %s"
