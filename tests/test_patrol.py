@@ -2160,6 +2160,33 @@ def test_decompose_and_dependency():
     check("仅派发 B（C 依赖未满足不派）", len(created) == 1, created)
 
 
+# ============================================================ 41. --self-improve 自我完善
+def test_self_improve_report():
+    section("41. --self-improve 日志自我完善报告")
+    d = fresh_dir()
+    cd = {"_nodes": {"mock": {
+        "axonhub/qwen": {"cooldown_until": time.time() + 3600, "cooldown_reason": "429"},
+        "axonhub/glm-5": {"cooldown_until": time.time() + 3600,
+                          "cooldown_reason": "transport stall"},
+    }}}
+    with open(os.path.join(d, "cd.json"), "w", encoding="utf-8") as f:
+        json.dump(cd, f)
+    jr = {"sessions": {"p1": {"from_model": "axonhub/deepseek",
+                              "to_model": "axonhub/qwen", "node": "mock"}},
+          "inplace": {}, "children": {}}
+    with open(os.path.join(d, "jr.json"), "w", encoding="utf-8") as f:
+        json.dump(jr, f)
+    cfgp = write_cfg(d, make_cfg(d))
+    rc, out = run_patrol(cfgp, ["--self-improve"])
+    check("返回 0", rc == 0, rc)
+    check("发现节点多模型冷却", "mock" in out and "冷却" in out, out[-400:])
+    check("发现换链记录", "换链" in out, out[-400:])
+    rep = os.path.join(d, "report.md")
+    rc2, out2 = run_patrol(cfgp, ["--self-improve", "--report-file", rep])
+    check("报告文件已写", os.path.exists(rep)
+          and "自我完善" in open(rep, encoding="utf-8").read(), rep)
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2211,6 +2238,7 @@ def main():
     test_print_automation_modes()
     test_push_content_verification()
     test_decompose_and_dependency()
+    test_self_improve_report()
 
     srv.shutdown()
     print("\n" + "=" * 56)

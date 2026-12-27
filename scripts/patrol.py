@@ -2077,6 +2077,57 @@ def build_push_prompt(task, cfg, dispatch_rec=None):
     return "\n".join(lines)
 
 
+def cmd_self_improve(cfg, args):
+    """基于运行日志生成自我完善报告（只读，不改配置）。
+
+    数据源：冷却账本（_nodes[node][model].cooldown_until/reason）、
+    恢复日志（journal.sessions 换链记录）、派发账本（failed 达上限熔断）。
+    产出「发现 → 建议」供人工确认后改 config.json（先建议后确认，不自动改）。
+    """
+    now = time.time()
+    findings = []
+    cd = load_cooldowns(cfg.cooldowns_file)
+    nodes = cd.get("_nodes") or {}
+    for node, blk in nodes.items():
+        active = {k: v for k, v in (blk or {}).items() if cooldown_until_of(v) > now}
+        if len(active) >= 2:
+            reasons = sorted({str((v or {}).get("cooldown_reason") or "")
+                              for v in active.values() if isinstance(v, dict)})
+            findings.append("● %s：%d 个模型冷却中（%s）。建议检查连通性或调整 model_chain。"
+                            % (node, len(active),
+                               "、".join(r for r in reasons if r) or "多次限流"))
+    jr = load_journal(cfg.journal_file)
+    sess = jr.get("sessions") or {}
+    if sess:
+        first = next(iter(sess.values()))
+        findings.append("● 恢复日志：%d 次换链（如 %s→%s 于节点 %s）。"
+                        % (len(sess), first.get("from_model", "?"),
+                           first.get("to_model", "?"), first.get("node", "?")))
+    ledger = tq.ledger_path(args.task_dir or getattr(cfg, "task_dir", "") or "docs/tdd")
+    tasks = tq.load_tasks(ledger)
+    cap = int(cfg.patrol.get("push_max_attempts") or 3)
+    broke = [t for t in tasks if t.get("status") == "failed"
+             and int(t.get("attempts") or 0) >= cap]
+    if broke:
+        findings.append("● %d 个任务熔断（failed 达上限 %d）：%s。建议人工复核 prompt/workdir。"
+                        % (len(broke), cap,
+                           "、".join(str(t.get("task_id") or "") for t in broke[:5])))
+    report = "\n".join([
+        "# opencode-tdd 自我完善报告", "",
+        "时间: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), "",
+        "## 发现（只建议，不自动改配置）", ""] +
+        (findings or ["（无异常，各项健康）"]) + [
+        "", "> 由 --self-improve 生成；确认后手工改 config.json。"])
+    print(report)
+    if args.report_file:
+        try:
+            with open(args.report_file, "w", encoding="utf-8") as f:
+                f.write(report)
+        except Exception as e:
+            print("[warn] 报告写入失败: %s" % e)
+    return 0
+
+
 def cmd_decompose(cfg, args):
     """从 JSON 规格导入任务（LLM 拆解产物）：--decompose <spec.json>。
 
@@ -2376,6 +2427,10 @@ def build_parser():
     # ---- --push 任务分发 ----
     ap.add_argument("--push-file", default="", help="只派发单任务文件（可选；缺省用账本 tasks.json）")
     ap.add_argument("--decompose", default="", help="从 JSON 规格导入任务（LLM 拆解产物）")
+    ap.add_argument("--self-improve", action="store_true",
+                    help="基于运行日志生成自我完善报告（只读，不改配置）")
+    ap.add_argument("--report-file", default="",
+                    help="把自我完善报告写到文件（默认只打印）")
     ap.add_argument("--push-sync", choices=["none", "pull", "commit", "both"], default="both",
                     help="git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit）")
     ap.add_argument("--task-dir", default="", help="任务账本目录（默认 docs/tdd）")
@@ -2403,6 +2458,9 @@ def main(argv=None):
         return cmd_init(opts)
 
     cfg = load_config(args.config, project_dir=(args.project or None))
+
+    if args.self_improve:
+        return cmd_self_improve(cfg, args)
 
     if args.decompose:
         return cmd_decompose(cfg, args)
