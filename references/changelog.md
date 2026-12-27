@@ -1,5 +1,16 @@
 # Changelog — opencode-tdd
 
+## 1.5.0 — 2026-12-27（自主任务分派智能体补全：定时分派 / 内容验证 / 拆解 / 自我完善）
+
+把 opencode-tdd 从「会话恢复 + 手工派发」补全为自主任务分派智能体：
+
+- **定时任务补齐**（P1/P5）：`--print-automation` 新增 `--automation-mode {patrol,push,both}`（默认 `both`，先恢复再派发）与 `--push-task-dir`；`cfg.automation` 增 `mode` / `push_task_dir`。`--push` 由此接入 automation cron——三类定时任务（自我完善 / 会话状态 / 任务分派）可由 `--self-improve`、`--patrol`、`--push` 分别承担。
+- **内容级任务验证**（P2）：任务可带 `verify`（`assert_contains` / `assert_absent`）；收结果时经 HTTP 读会话消息（`list_messages` + `extract_text`）校验，写入 `task["verification"]={ok,details,at}`。不碰工作节点文件系统。
+- **任务拆解与依赖**（P3）：`--decompose <spec.json>` 把 LLM 拆解产出的 JSON 规格导入账本（带 `depends_on`，已存在 `task_id` 幂等跳过）；`task_queue.ready_tasks` 实现拓扑就绪判定；`patrol.push_dependency_gating`（默认 false）开启后未满足依赖的 `pending` 不派发。
+- **基于日志的自我完善**（P4）：`--self-improve`（只读，不改配置）读冷却账本 / 恢复日志 / 派发账本，产出「发现→建议」报告，`--report-file` 持久化。先建议后确认，不自动改 config.json。
+- **同步**：`config.example.json`（`automation.mode/push_task_dir`、`patrol.push_dependency_gating`）、`build_default_config()`、SKILL.md（CLI 表、任务账本字段 `verify/verification/depends_on`、配置表、自动化段）、bump v1.5.0。
+- **验证**：全量 **387 通过 / 0 失败**；新增组 38（automation 三模式）、39（内容验证）、40（拆解+依赖门控）、41（自我完善）共 19 项用例。
+
 ## 1.4.1 — 2026-12-27（清理 9 项既有测试漂移，全量转绿）
 
 历史上长期存在的 9 个测试失败全部修好，测试套件从「363 通过 / 9 失败」转为 **363 通过 / 0 失败**（全绿）。两处漂移：

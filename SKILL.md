@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.4.0
+version: 1.5.0
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -33,7 +33,7 @@ usageExamples:
 | 能力 | 命令 | 说明 |
 |---|---|---|
 | 首次初始化 | `--init [--install-mode shared\|project]` | 生成本机配置（共用/项目级），并给出下一步指引 |
-| 自动化任务规格 | `--print-automation [--role X] [--schedule cron]` | 输出每角色一条 automation 任务 spec（交给 `tools.automation.create`） |
+| 自动化任务规格 | `--print-automation [--role X] [--schedule cron] [--automation-mode patrol/push/both]` | 输出每角色一条 automation 任务 spec（mode=both 先恢复再派发；交给 `tools.automation.create`） |
 | 角色与范围 | `--roles` | 查看研发负责人 / 测试负责人及其范围 |
 | workbuddy 任务 | 自动（`--inspect` / `--patrol` 内置） | 自动发现 `.workbuddy/tasks.json` 账本并把任务与 opencode 会话关联 |
 | 仅 workbuddy | `--patrol --workbuddy` / `--no-workbuddy` | 只处理（或关闭）workbuddy 任务关联会话 |
@@ -47,6 +47,8 @@ usageExamples:
 | 单任务文件 | `--push-file <path>` | 只派发单任务文件（可选；缺省用账本 tasks.json） |
 | git 同步模式 | `--push-sync {none,pull,commit,both}` | git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit） |
 | 账本目录 | `--task-dir <dir>` | 任务账本目录（默认 docs/tdd） |
+| 拆解导入 | `--decompose <spec.json>` | 从 JSON 规格导入任务（LLM 拆解产物，可带 `depends_on`） |
+| 自我完善 | `--self-improve [--report-file <path>]` | 基于运行日志生成自我完善报告（只读，不改配置） |
 
 ## 任务账本（docs/tdd/tasks.json）
 
@@ -72,6 +74,9 @@ usageExamples:
 | `gate` | object | 决策门（跨角色接力）：`{question, options, resolution, resolved_by, resolved_at}`；未决议时任务 `blocked` |
 | `note` | string | 无唤醒进度备注（≤500 字符，`task-update --note` 的借用法） |
 | `last_error` | string | 最近一次派发/收结果错误摘要 |
+| `verify` | object | **内容级验证条件**（可选）：`{assert_contains: [...], assert_absent: [...]}`；收结果时经 HTTP 读会话消息校验 |
+| `verification` | object | 验证结果（succeeded 且带 `verify` 时写入）：`{ok, details, at}` |
+| `depends_on` | array | 任务依赖（可选）：`["T1", ...]`；`push_dependency_gating=true` 时未满足依赖的 `pending` 不派发 |
 | `dispatch_node` | string | 当前派发到的工作节点名（顶层冗余，兼容旧账本） |
 | `dispatch_session` | string | 当前派发创建的 opencode 会话 id（顶层冗余，兼容旧账本） |
 | `dispatched_at` | string | 当前派发时间（ISO 8601） |
@@ -284,6 +289,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `push_max_attempts` | `3` | `--push` 失败重试的熔断上限：`failed` 任务重排队到 `attempts` 达此数即保持终态 `failed`（配合 `push_requeue_on_failed` 生效）。 |
 | `push_requeue_on_failed` | `true` | `--push` 收结果遇 `failed`（没能干完）时，是否回 `pending` 下一轮重派（熔断未到）。默认 `true`；设 `false` 则失败即终态（不重试）。 |
 | `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径）。关闭则只发原 `prompt`。 |
+| `push_dependency_gating` | `false` | `--push` 是否启用**依赖门控**：`pending` 任务仅当 `depends_on` 全部 `done` 才派发（拆解后的拓扑排序）。默认关闭 = 不依赖过滤（保持既有行为）。 |
 
 ### 角色 `roles`
 
@@ -301,15 +307,16 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 - `scope.nodes` / `scope.agents` / `scope.directories` / `scope.workbuddy_labels` / `scope.workbuddy_stages`：任一非空即启用该维度过滤（AND）；全空 = 全量。
 - 阶段值是**可配置**的：`config.example.json` 给 dev_lead 配了 `["GREEN","YELLOW","IMPL"]`；若只要求 GREEN/YELLOW，改成 `["GREEN","YELLOW"]` 即可，test_lead 保持 `["RED"]`。两条任务的阶段集合不要重叠。
 - `agents` 大小写不敏感；`directories` 为前缀匹配（会话 `location.directory`）；`workbuddy_labels`/`workbuddy_stages` 匹配会话关联任务的 `label` / `tdd_stage`（需 workbuddy 发现开启）。
-- 自动化任务以 `--patrol --role <role>` 运行，只处理该角色范围内的会话。
+- 自动化任务以 `--patrol --role <role>` 运行（mode=both 时先 `--patrol` 再 `--push`），只处理该角色范围内的会话。
 
 ### 自动化 `automation`
 
 ```json
-"automation": {"enabled": true, "schedule": "0 */2 * * *", "roles": ["dev_lead", "test_lead"]}
+"automation": {"enabled": true, "schedule": "0 */2 * * *", "roles": ["dev_lead", "test_lead"],
+               "mode": "both", "push_task_dir": ""}
 ```
 
-`--print-automation` 按 `roles` 生成任务、按 `schedule` 生成 cron；`--schedule` 可临时覆盖。
+`--print-automation` 按 `roles` 生成任务、按 `schedule` 生成 cron；`--schedule` 可临时覆盖。`mode`（`patrol`/`push`/`both`）决定 cron 是只恢复、只派发还是先恢复再派发；`push_task_dir` 为 `--push` 的账本目录（默认 `docs/tdd`）。`--automation-mode` / `--push-task-dir` 可临时覆盖。
 
 > **超时与预算**：自动化任务的 `timeout`（`--print-automation` 默认 `10 minutes`）必须**大于** `patrol.resume_budget_secs`（默认 300s）+ 每节点探测开销，否则任务会在预算内仍被超时杀掉。整轮预算由脚本内部强制——到点即停，绝不拖过自动化 `timeout`；节点过多时由 `per_node_budget_secs` 保证每个节点每轮都分到时间（不会让单节点饿死其它节点）。
 
