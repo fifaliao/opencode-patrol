@@ -304,7 +304,7 @@ def test_model_refs():
           "axonhub/qwen")
     check("model_provider", patrol.model_provider("sensenova/x") == "sensenova")
     check("model_to_wire", patrol.model_to_wire("axonhub/qwen") ==
-          {"providerID": "axonhub", "modelID": "qwen"})
+          {"providerID": "axonhub", "id": "qwen"})
     check("None 安全", patrol.model_ref_from_str(None) is None and
           patrol.model_key(None) == "")
 
@@ -551,7 +551,7 @@ def test_e2e_429_strategies():
     check("switch: parentID 派生自父会话", bool(c429), creates)
     if c429:
         cm = c429[0]["model"] or {}
-        check("switch: 落到下一档 axonhub/qwen", cm.get("providerID") == "axonhub" and cm.get("modelID") == "qwen", cm)
+        check("switch: 落到下一档 axonhub/qwen", cm.get("providerID") == "axonhub" and cm.get("id") == "qwen", cm)
     cd = read_json(os.path.join(d, "cd.json"))
     blk = (cd.get("_nodes") or {}).get("mock") or {}
     check("switch: 已给 axonhub/deepseek 写冷却", "axonhub/deepseek" in blk, list(blk.keys()))
@@ -612,7 +612,7 @@ def test_e2e_429_strategies():
     if cs:
         cm = cs[0]["model"] or {}
         check("sensenova 换链落到链上下一档（6.8 已冷却→6.7）",
-              cm.get("providerID") == "sensenova" and cm.get("modelID") == "sensenova-6.7-flash-lite", cm)
+              cm.get("providerID") == "sensenova" and cm.get("id") == "sensenova-6.7-flash-lite", cm)
 
 
 # ============================================================ 10. 冷却解析优先级
@@ -666,7 +666,7 @@ def test_e2e_fallback_chain():
     creates = actions(STATE.log, "create_session")
     cm = (creates[0]["model"] if creates else {}) or {}
     check("跳过冷却的 qwen → 选 glm-5",
-          cm.get("providerID") == "axonhub" and cm.get("modelID") == "glm-5", cm)
+          cm.get("providerID") == "axonhub" and cm.get("id") == "glm-5", cm)
 
     # B) available_models 过滤：只提供 deepseek + kimi → 选 kimi
     STATE.reset()
@@ -678,7 +678,7 @@ def test_e2e_fallback_chain():
     creates = actions(STATE.log, "create_session")
     cm = (creates[0]["model"] if creates else {}) or {}
     check("available_models 过滤 → 选可用的 kimi",
-          cm.get("providerID") == "axonhub" and cm.get("modelID") == "kimi", cm)
+          cm.get("providerID") == "axonhub" and cm.get("id") == "kimi", cm)
 
     # C) 整链全冷却 → 降级暂停
     STATE.reset()
@@ -714,7 +714,7 @@ def test_e2e_model_unavailable():
     if cn:
         cm = cn[0]["model"] or {}
         check("no-route → 排除当前 deepseek，落到 qwen",
-              cm.get("modelID") == "qwen", cm)
+              cm.get("id") == "qwen", cm)
     cd = read_json(os.path.join(d, "cd.json"))
     blk = (cd.get("_nodes") or {}).get("mock") or {}
     rec = blk.get("axonhub/deepseek") or {}
@@ -806,6 +806,7 @@ def test_e2e_slot_limit():
     d = fresh_dir()
     c = make_cfg(d)
     c["nodes"][0]["concurrency_limit"] = 1  # 运行中占满
+    c["patrol"]["resume_ignore_concurrency"] = False  # 恢复按并发位节流（默认已改 true，显式关闭以测槽位）
     cfg = write_cfg(d, c)
     rc, out = run_patrol(cfg, ["--resume", "--explain", "--client", "mock"])
     check("并发位被运行中会话占满 → 待恢复会话无位跳过",
@@ -1480,7 +1481,7 @@ def test_node_model_chain():
     run_patrol(cfgp, ["--resume", "--switch-only", "--client", "mock"])
     creates = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
     check("端到端：节点链生效（落到 qwen 而非供应商链 kimi）",
-          bool(creates) and creates[0]["model"].get("modelID") == "qwen", creates)
+          bool(creates) and creates[0]["model"].get("id") == "qwen", creates)
 
     # C) 节点链中的不可用模型被 available_models 过滤
     STATE.reset()
@@ -1492,7 +1493,7 @@ def test_node_model_chain():
     run_patrol(cfgp2, ["--resume", "--switch-only", "--client", "mock"])
     creates2 = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
     check("节点链中不可用模型被跳过，选下一档",
-          bool(creates2) and creates2[0]["model"].get("modelID") == "qwen", creates2)
+          bool(creates2) and creates2[0]["model"].get("id") == "qwen", creates2)
 
     # D) --check-config 展示每节点并发与模型链
     buf = io.StringIO()

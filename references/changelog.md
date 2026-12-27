@@ -1,5 +1,14 @@
 # Changelog — opencode-tdd
 
+## 1.4.1 — 2026-12-27（清理 9 项既有测试漂移，全量转绿）
+
+历史上长期存在的 9 个测试失败全部修好，测试套件从「363 通过 / 9 失败」转为 **363 通过 / 0 失败**（全绿）。两处漂移：
+
+- **`modelID` → `id` 键漂移（8 项）**：`model_to_wire` 早已按服务端 create-session 契约改为输出 `{providerID, id}`（旧 `modelID` 键会触发 400），但 8 条断言仍期望旧键——`model_to_wire` 直测、429 switch 换链、sensenova 换链、回退链跳冷却、`available_models` 过滤、no-route 排除、端到端节点链、节点链不可用模型跳过。已全部改为断言 `id`。测试里唯一保留 `modelID` 的是 `model_ref_from_str` 的**输入兼容**用例（生产侧仍接受旧键入参并归一为 `id`）。
+- **`resume_ignore_concurrency` 默认翻转（1 项）**：恢复默认改为不限并发后，`test_e2e_slot_limit` 用默认配置已不会触发 `[slot]` 跳过分支。该用例显式设 `patrol.resume_ignore_concurrency=false` 继续测槽位节流，断言语义不变。
+
+同步 AGENTS.md「Known state」基线说明。纯测试修正，不改生产代码。
+
 ## 1.4.0 — 2026-12-25（--push 借鉴 Orca：派发记录 / worker_done 恰好一次 / 熔断重排队）
 
 借鉴 Stably AI Orca（多 Agent 编排）的 Run/Task/Dispatch 模型，落地到 `--push` 任务账本与派发流程：

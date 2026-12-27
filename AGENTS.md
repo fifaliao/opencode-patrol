@@ -39,7 +39,7 @@ Start with `SKILL.md` (the skill manifest + authoritative user guide). `referenc
 
 ## Known state / gotchas
 
-- Test suite is currently **222 pass / 9 fail**. The 9 failures are **pre-existing test drift** — assertions still expect `modelID` keys after `model_to_wire` switched to `id` (commit `9e35af4`), plus a few related model-chain/`available_models` cases. They are not regressions from normal edits; verify before "fixing" them.
+- Test suite is currently **363 pass / 0 fail** (fully green). The historical 9 drift failures were fixed: 8 asserted the old `modelID` wire key (`model_to_wire` correctly emits `{providerID, id}` — the server's create-session contract), and 1 asserted slot-limited recovery with the default config after `patrol.resume_ignore_concurrency` flipped to `true` (now set to `False` explicitly in `test_e2e_slot_limit` to still exercise slot throttling).
 - **Windows GBK console**: printing non-ASCII to a redirected stream raises `UnicodeEncodeError`. Set `$env:PYTHONIOENCODING='utf-8'` (or `python -u` + UTF-8 file redirect) when capturing output.
 - **Git "dubious ownership"**: this repo's `.git` is owned by `Administrators`; a normal user gets `fatal: detected dubious ownership`. Fix once: `git config --global --add safe.directory E:/wbspace/skills/opencode-patrol`.
 - **Rune web shell**: local node with `base_url` pointing to Rune web returns HTML, not JSON. Patrol still works via SQLite; **recovery degrades to read-only report**. To enable local recovery, run `opencode serve --hostname 127.0.0.1 --port <port> --cors` and point `base_url` to that port.
