@@ -2061,6 +2061,56 @@ def test_print_automation_modes():
     check("默认 both 同时含 --patrol 与 --push", "--patrol" in out and "--push" in out, out)
 
 
+# ============================================================ 39. --push 内容级验证
+def test_push_content_verification():
+    section("39. --push 内容级验证（verify.assert_contains / assert_absent）")
+    STATE.reset()
+    STATE.sessions = [mk("ses_ver", "验证任务", "succeeded", AXON_DEEPSEEK)]
+    STATE.messages = {"ses_ver": [msg_user("做登录"),
+                                  {"info": {"role": "assistant"},
+                                   "parts": [{"type": "text", "text": "已实现登录，测试通过"}]}]}
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    t_ok = task_queue.new_task("T_VOK", "验证", "p", owner_role="dev_lead")
+    t_ok["verify"] = {"assert_contains": ["登录", "测试通过"], "assert_absent": ["失败"]}
+    task_queue.transition(t_ok, "dispatched", dispatch_node="mock", dispatch_session="ses_ver")
+    task_queue.save_tasks(ledger, [t_ok])
+    args = patrol.build_parser().parse_args(["--push", "--task-dir", d, "--push-sync", "none"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+    t2 = task_queue.load_tasks(ledger)[0]
+    v = t2.get("verification") or {}
+    check("验证已记录且通过", v.get("ok") is True, v)
+    check("验证含通过明细", any("通过" in str(x) for x in (v.get("details") or [])), v)
+    check("验证通过打印 [verify]", "[verify]" in out, out[-200:])
+
+    STATE.reset()
+    STATE.sessions = [mk("ses_ver2", "验证任务2", "succeeded", AXON_DEEPSEEK)]
+    STATE.messages = {"ses_ver2": [msg_user("做"),
+                                   {"info": {"role": "assistant"},
+                                    "parts": [{"type": "text", "text": "实现完成但测试失败"}]}]}
+    d2 = fresh_dir()
+    cfg2 = make_cfg(d2)
+    write_cfg(d2, cfg2)
+    ledger2 = os.path.join(d2, "tasks.json")
+    t_bad = task_queue.new_task("T_VBAD", "验证", "p", owner_role="dev_lead")
+    t_bad["verify"] = {"assert_absent": ["失败"]}
+    task_queue.transition(t_bad, "dispatched", dispatch_node="mock", dispatch_session="ses_ver2")
+    task_queue.save_tasks(ledger2, [t_bad])
+    args2 = patrol.build_parser().parse_args(["--push", "--task-dir", d2, "--push-sync", "none"])
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        patrol.cmd_push(patrol.Config(cfg2), args2)
+    t2b = task_queue.load_tasks(ledger2)[0]
+    v2 = t2b.get("verification") or {}
+    check("验证失败记录 ok=False", v2.get("ok") is False, v2)
+    check("验证失败打印 [verify]", "[verify]" in buf2.getvalue(), buf2.getvalue()[-200:])
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2110,6 +2160,7 @@ def main():
     test_push_single_file()
     test_push_cli_main()
     test_print_automation_modes()
+    test_push_content_verification()
 
     srv.shutdown()
     print("\n" + "=" * 56)

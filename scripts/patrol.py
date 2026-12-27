@@ -2027,6 +2027,35 @@ def _current_dispatch_id(task):
     return rec.get("dispatch_id") if isinstance(rec, dict) else None
 
 
+def _verify_task(task, cc, sid):
+    """内容级验证（只走 HTTP，不碰工作节点文件系统）。
+
+    task.verify = {"assert_contains": [...], "assert_absent": [...]}
+    返回 (ok, details, text)。
+    """
+    spec = task.get("verify") or {}
+    if not isinstance(spec, dict):
+        return True, ["verify 非 dict，跳过"], ""
+    msgs = []
+    try:
+        msgs = cc.list_messages(sid, limit=20)
+    except Exception as e:
+        return False, ["读取消息失败: %s" % str(e)[:80]], ""
+    text = "\n".join(OpenCodeClient.extract_text(m) for m in msgs)
+    details, ok = [], True
+    for needle in spec.get("assert_contains") or []:
+        if needle not in text:
+            ok = False
+            details.append("缺少: %s" % needle)
+    for needle in spec.get("assert_absent") or []:
+        if needle in text:
+            ok = False
+            details.append("不应出现: %s" % needle)
+    if ok:
+        details.append("验证通过")
+    return ok, details, text[:200]
+
+
 def build_push_prompt(task, cfg, dispatch_rec=None):
     """拼工作节点任务指令：任务 prompt + worker 契约前言（借 Orca Worker contract）。
 
@@ -2121,6 +2150,11 @@ def cmd_push(cfg, args):
                 # 干完了（结果不佳也写进 summary，不当失败）
                 if tq.record_worker_done(task, did, outcome, summary=summary, now_ms=now_m):
                     collected += 1
+                    if task.get("verify"):
+                        vok, vdet, _vtext = _verify_task(task, cc, sid)
+                        task["verification"] = {"ok": vok, "details": vdet, "at": now_m}
+                        print("  [verify] %s %s" % (task.get("task_id"),
+                              "通过" if vok else "失败: " + "; ".join(vdet)))
             elif outcome in ("failed", "error", "interrupted"):
                 # 没能干完 → 失败；熔断未到且配置允许时回 ready（下一轮重派）
                 if tq.record_worker_done(task, did, "failed", summary=summary, now_ms=now_m):
