@@ -50,7 +50,10 @@
     "stall_attempts_max": 3,
     "transport_stall_attempts_max": 3,
     "no_rate_limit_models": ["axonhub/deepseek"],
-    "in_place_retry_after_cooldown": false
+    "in_place_retry_after_cooldown": false,
+    "push_max_attempts": 3,
+    "push_requeue_on_failed": true,
+    "push_worker_preamble": true
   },
   "vendor_rules": {
     "_说明": "按 providerID 定制的 429/限流/日限额恢复规则。in_place_first=true 表示遇 429 先用当前模型原地重试；随后或 in_place_first=false 时走 fallback_chain 换链恢复。fallback_chain 条目可为 'providerID/modelID'（完整）或裸 'modelID'（视为同 provider）。",

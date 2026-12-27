@@ -8,6 +8,10 @@ task_queue.py — 主节点→工作节点任务分发（--push）的账本读�
 公共接口（均为纯函数 / 可注入 git，便于测试与复用）：
   · ledger_path / new_task / load_tasks / save_tasks        — 任务账本（tasks.json）读写
   · transition / pending_for / dispatched_for               — 任务状态机与查询
+  · new_dispatch / current_dispatch / find_dispatch / ensure_dispatch — 派发记录（Orca Dispatch）
+  · record_worker_done / is_done / is_failed / requeue      — 终局报告（恰好一次）与熔断重排队
+  · ledger_active_count                                     — 账本侧活跃派发计数（并发位）
+  · set_note / gate_create / gate_resolve                   — 进度备注 / 决策门（跨角色接力）
   · free_slots / pick_node                                  — 并发槽位与节点选择
   · find_repo_root / run_git / git_pull / git_commit / git_sync — git 同步
 
@@ -15,6 +19,17 @@ task_queue.py — 主节点→工作节点任务分发（--push）的账本读�
   pending → dispatched → done
   pending → failed（派发前取消）
   dispatched → failed
+  dispatched → pending（瞬态失败回 ready，熔断未到）
+  failed → pending（熔断未到，重排队）
+  pending/ dispatched → blocked（决策门挂起）
+  blocked → pending / dispatched（决策门已决议）
+
+借鉴 Orca（Stably AI 多 Agent 编排）的 Run/Task/Dispatch 模型：
+  · 任务（Task）与派发（Dispatch）分离——一个任务可有多次派发尝试，
+    每次派发独立记录（dispatch_id / 会话 / 节点 / 状态 / worker_done）。
+  · worker_done 恰好一次：按 dispatch_id 幂等，stale 重试无法关闭错误的派发。
+  · succeeded 与 failed 语义分离：failed = 没能干完（可重试）；succeeded =
+    干完了即使结果不佳（问题写进 summary）。
 """
 
 import json
@@ -23,11 +38,20 @@ import subprocess
 
 DEFAULT_TASK_DIR = "docs/tdd"
 
+# 终态 / 活跃态集合。
+TERMINAL_STATUSES = ("done", "failed")
+LIVE_STATUSES = ("pending", "dispatched", "blocked")
+
 # 合法状态转移表。
 _ALLOWED_TRANSITIONS = {
-    "pending": {"dispatched", "failed"},
-    "dispatched": {"done", "failed"},
+    "pending": {"dispatched", "failed", "blocked"},
+    "dispatched": {"done", "failed", "pending", "blocked"},
+    "failed": {"pending"},
+    "blocked": {"pending", "dispatched"},
 }
+
+# 单次派发状态集合（worker_done 之外的活跃派发）。
+_DISPATCH_ACTIVE = "active"
 
 # git_sync 缺省提交信息。
 _SYNC_COMMIT_MSG = "同步任务账本"
@@ -42,7 +66,12 @@ def ledger_path(task_dir):
 # ============================================================ 任务构造
 def new_task(task_id, title, prompt, workdir=None, agent=None, model=None,
              stage=None, owner_role=None):
-    """新建任务 dict，默认 status="pending"，其余字段为空/None。"""
+    """新建任务 dict，默认 status="pending"，其余字段为空/None。
+
+    追加字段（Orca 派发模型）：dispatches（每次派发尝试）、worker_done（终局报告，
+    恰好一次）、attempts（已派发次数）、dispatch_seq（自增序号）、gate（决策门）、
+    note（无唤醒进度备注）、last_error（最近一次派发/收结果错误）。
+    """
     return {
         "task_id": task_id,
         "title": title,
@@ -53,6 +82,14 @@ def new_task(task_id, title, prompt, workdir=None, agent=None, model=None,
         "stage": stage,
         "owner_role": owner_role,
         "status": "pending",
+        "dispatches": [],
+        "worker_done": None,
+        "attempts": 0,
+        "dispatch_seq": 0,
+        "gate": None,
+        "note": None,
+        "note_at": None,
+        "last_error": None,
     }
 
 
@@ -108,6 +145,183 @@ def pending_for(tasks, role=None):
 def dispatched_for(tasks):
     """status=="dispatched" 的任务列表。"""
     return [t for t in tasks if isinstance(t, dict) and t.get("status") == "dispatched"]
+
+
+# ============================================================ 派发记录（Orca Dispatch）
+def dispatch_id(task_id, seq):
+    """派发记录 id：`<task_id>#<seq>`（可读、稳定，便于人工在 git 账本里核对）。"""
+    return "%s#%d" % (task_id, seq)
+
+
+def new_dispatch(task, node, session_id, now_ms=None):
+    """登记一次派发尝试：追加 dispatches 记录，自增 dispatch_seq / attempts。
+
+    同时把「当前派发」写到任务顶层（dispatch_node / dispatch_session /
+    dispatched_at），兼容旧格式账本与 `--push` 收结果路径。返回该派发记录。
+    """
+    seq = int(task.get("dispatch_seq") or 0) + 1
+    task["dispatch_seq"] = seq
+    task["attempts"] = int(task.get("attempts") or 0) + 1
+    rec = {
+        "dispatch_id": dispatch_id(task.get("task_id") or "", seq),
+        "task_id": task.get("task_id"),
+        "node": node,
+        "session_id": session_id,
+        "attempt": seq,
+        "status": _DISPATCH_ACTIVE,
+        "worker_done": None,
+        "created_at": now_ms,
+    }
+    task.setdefault("dispatches", []).append(rec)
+    task["dispatch_node"] = node
+    task["dispatch_session"] = session_id
+    task["dispatched_at"] = now_ms
+    return rec
+
+
+def current_dispatch(task):
+    """最近一次派发记录；无则返回 None。"""
+    ds = task.get("dispatches") or []
+    return ds[-1] if ds else None
+
+
+def find_dispatch(task, dispatch_id_value):
+    """按 dispatch_id 查派发记录；dispatch_id_value 为空时回退最近一次。"""
+    ds = task.get("dispatches") or []
+    if dispatch_id_value:
+        for d in ds:
+            if isinstance(d, dict) and d.get("dispatch_id") == dispatch_id_value:
+                return d
+        return None
+    return current_dispatch(task)
+
+
+def ensure_dispatch(task, now_ms=None):
+    """为旧格式账本补登派发记录（有顶层派发字段但无 dispatches 时）。"""
+    if current_dispatch(task) is not None:
+        return current_dispatch(task)
+    sid = task.get("dispatch_session")
+    node = task.get("dispatch_node")
+    if not sid:
+        return None
+    return new_dispatch(task, node, sid, now_ms=task.get("dispatched_at") or now_ms)
+
+
+# ============================================================ 终局报告（worker_done 恰好一次）
+def record_worker_done(task, dispatch_id_value, outcome, summary=None,
+                       files_modified=None, now_ms=None):
+    """按 dispatch_id 幂等地记录终局报告；已记录则返回 False（stale 重试不再覆盖）。
+
+    outcome 语义（借 Orca）：
+      succeeded/completed → 任务干完了（结果不佳也写进 summary），任务 done；
+      failed           → 没能干完（如拿不到仓库），任务 failed，可重排队。
+    任务状态必须为 dispatched 才会落定；已是终态视为「别人先落了」→ False。
+    """
+    rec = find_dispatch(task, dispatch_id_value)
+    if rec is None:
+        rec = ensure_dispatch(task, now_ms=now_ms)
+    if rec is None:
+        return False
+    if rec.get("worker_done") is not None:
+        return False                      # 已落定：恰好一次
+    if task.get("status") != "dispatched":
+        return False                      # 别人先落定了
+
+    wd = {
+        "dispatch_id": rec.get("dispatch_id"),
+        "task_id": task.get("task_id"),
+        "outcome": outcome,
+        "summary": summary,
+        "files_modified": files_modified or [],
+        "at": now_ms,
+    }
+    rec["worker_done"] = wd
+    rec["status"] = "done" if outcome in ("succeeded", "completed") else "failed"
+
+    new_status = "done" if outcome in ("succeeded", "completed") else "failed"
+    transition(task, new_status, finished_at=now_ms, worker_done=wd)
+    task["last_error"] = None if new_status == "done" else summary
+    return True
+
+
+def is_done(task):
+    return task.get("status") == "done"
+
+
+def is_failed(task):
+    return task.get("status") == "failed"
+
+
+def requeue(task, reason=None, now_ms=None):
+    """熔断未到：失败回 ready（failed → pending），保留 attempts 供熔断计数。"""
+    fields = {"requeued_at": now_ms}
+    if reason is not None:
+        fields["last_error"] = reason
+    transition(task, "pending", **fields)
+    return task
+
+
+# ============================================================ 并发位：账本侧活跃派发
+def ledger_active_count(tasks, node_name):
+    """账本里在该节点上「仍活跃」的派发数：status=active 且尚未 worker_done。
+
+    只计每任务最近一次派发；已落定（worker_done）的派发不再占位——否则
+    已完成的 worker 会话仍占着并发位，会让「最空节点」算错。
+    """
+    n = 0
+    for t in tasks or []:
+        if not isinstance(t, dict):
+            continue
+        cur = current_dispatch(t)
+        if cur is None or not node_name or cur.get("node") != node_name:
+            continue
+        if cur.get("status") == _DISPATCH_ACTIVE and not cur.get("worker_done"):
+            n += 1
+    return n
+
+
+# ============================================================ 进度备注（无唤醒上报）
+def set_note(task, text, now_ms=None):
+    """写无唤醒进度备注（≤500 字符，超长截断）。返回最终写入的字符串。"""
+    s = "" if text is None else str(text)
+    if len(s) > 500:
+        s = s[:497] + "..."
+    task["note"] = s
+    task["note_at"] = now_ms
+    return s
+
+
+# ============================================================ 决策门（跨角色接力）
+def gate_create(task, question, options=None, by=None, now_ms=None):
+    """为任务建一个决策门（coordinator 拥有的问题），并把任务挂起为 blocked。"""
+    gate = {
+        "question": question,
+        "options": list(options or []),
+        "resolution": None,
+        "resolved_by": None,
+        "resolved_at": None,
+        "created_by": by,
+        "created_at": now_ms,
+    }
+    task["gate"] = gate
+    if task.get("status") in ("pending", "dispatched"):
+        transition(task, "blocked",
+                   blocked_reason=("等待决策门: %s" % str(question))[:200])
+    return gate
+
+
+def gate_resolve(task, resolution, by=None, now_ms=None):
+    """决议决策门：首个决议生效；同值重放幂等；冲突返回 False（answer_conflict）。"""
+    gate = task.get("gate")
+    if not isinstance(gate, dict):
+        raise ValueError("任务未建决策门: %r" % (task.get("task_id"),))
+    if gate.get("resolution") is None:
+        gate["resolution"] = resolution
+        gate["resolved_by"] = by
+        gate["resolved_at"] = now_ms
+        task["blocked_reason"] = None
+        return True
+    return gate.get("resolution") == resolution
 
 
 # ============================================================ 并发槽位与节点选择

@@ -1,5 +1,21 @@
 # Changelog — opencode-tdd
 
+## 1.4.0 — 2026-12-25（--push 借鉴 Orca：派发记录 / worker_done 恰好一次 / 熔断重排队）
+
+借鉴 Stably AI Orca（多 Agent 编排）的 Run/Task/Dispatch 模型，落地到 `--push` 任务账本与派发流程：
+
+- **派发记录 `dispatches[]`**（`task_queue.py`）：每次派发独立登记 `{dispatch_id, task_id, node, session_id, attempt, status, worker_done, created_at}`；`dispatch_id` = `<task_id>#<seq>`（可读、稳定，便于人工在 git 账本里核对）。顶层 `dispatch_node`/`dispatch_session`/`dispatched_at` 保留为冗余字段，兼容旧账本。
+- **worker_done 恰好一次**：`record_worker_done(task, dispatch_id, outcome, …)` 按 `dispatch_id` 幂等落定——**stale 重试或另一位 master 先落定都不会重复计数或覆盖已有终局报告**（Orca Worker contract：完成消息带 taskId + dispatchId）。
+- **succeeded 与 failed 语义分离**（Orca）：`succeeded/completed` = 干完了（结果不佳也写进 `summary`，不算失败）；`failed` = 没能干完（拿不到仓库/权限/依赖缺失），可重排队。
+- **熔断重排队**（Orca「回 ready / 熔断」）：新增 `patrol.push_max_attempts`（默认 3）+ `patrol.push_requeue_on_failed`（**默认 `true`**）。`failed` 任务在 `attempts < push_max_attempts` 内回 `pending` 下一轮重派，达上限保持 `failed`（熔断）；设 `false` 则失败即终态。`pending` 在收结果**之前**计算，故回 ready 的任务**不**在同一轮抢槽位重试。
+- **并发位修正**（Orca：完成的 worker 不再占位、新派发立即计入）：`running_map` 改为取「节点运行会话」与「**账本活跃派发**（`ledger_active_count`，只计未落定的活跃派发）」的**较大值**——本轮已派发但尚未出现在节点枚举里的会话也占位，避免超额派发；已完成派发不再占位，避免把「最空节点」算错。
+- **节点连接失败本轮拉黑**（Orca「没有可用 setup 就不要往那推」）：`create_session` 抛连接层错误（`OpenCodeError` code 0）→ 该节点加入 `dead_nodes`，后续 pending 任务不再逐个白撞；节点枚举失败也按账本侧活跃派发计，不把它当「全空」抢派发。
+- **worker 契约前言**（Orca Worker contract / `task-update --note` 借鉴）：派发指令末尾附 `[opencode-tdd 派发契约]`（task_id / dispatch_id / 节点 / 上报口径），可经 `patrol.push_worker_preamble=false` 关闭。
+- **决策门 `gate`**（Orca Decision gates / 跨角色接力）：`gate_create` 建门并挂起任务为 `blocked`；`gate_resolve` 首个决议生效、同值重放幂等、冲突返回 `False`（answer_conflict）。状态机新增 `blocked`。
+- **进度备注 `note`**（≤500 字符截断，`task-update --note` 借用法），`set_note` 写入。
+- **同步**：`config.example.json`、`build_default_config()`、SKILL.md 任务账本字段/状态机/运行参数表。
+- **验证**：全量测试 **354 通过 / 9 失败**（9 项为既有基线漂移，非本改动引入）；新增 30b（派发记录/恰好一次/熔断/决策门/活跃计数）、34b（派发记录+契约前言）、34c（failed→回 ready）三组用例；既有 34（`--push` 收结果）改为断言**默认的失败回 ready**（`failed` + `worker_done.outcome=failed` + `attempts` 保留）。
+
 ## 1.3.0 — 2026-12-25（保底模型 `no_rate_limit_models`：不做 429 判断）
 
 - **背景**：所有节点共用同一条回退链，链上模型逐个 429 冷却后，`_next_fallback_model` 会把整条链都判为不可用 → `degraded` 暂停，**即使链上还留着一个从不限流的保底模型（如 deepseek）**。需要「不做 429 判断」的保底模型，保证任何时刻都还有模型可换。

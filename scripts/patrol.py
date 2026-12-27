@@ -1869,7 +1869,9 @@ def build_default_config(install_mode, project_dir):
                    "session_enum_limit": 1000, "resume_budget_secs": 300,
                    "per_node_budget_secs": 0,
                    "recent_window_min": 10, "stall_attempts_max": 3,
-                   "transport_stall_attempts_max": 3, "no_rate_limit_models": []},
+                   "transport_stall_attempts_max": 3, "no_rate_limit_models": [],
+                   "push_max_attempts": 3, "push_requeue_on_failed": True,
+                   "push_worker_preamble": True},
         "roles": dict(DEFAULT_ROLES),
         "vendor_rules": vendor_rules,
         "global_model_chain": ["deepseek", "qwen", "glm-5"],
@@ -1993,16 +1995,56 @@ def cmd_roles(cfg, opts):
 
 
 # ============================================================ 任务分发（--push）
+def _is_conn_error(e):
+    """节点连接层故障（ECONNREFUSED / 超时 / DNS）：OpenCodeError 且 code==0。
+
+    借 Orca「没有可用 setup 就不要往那推」——一个节点连接失败后，本轮不再对
+    它逐个任务重试（否则每个 pending 任务都要白撞一次）。
+    """
+    return isinstance(e, OpenCodeError) and int(getattr(e, "code", 0) or 0) == 0
+
+
+def _current_dispatch_id(task):
+    """任务当前派发的 dispatch_id；旧格式账本（无 dispatches）返回 None。"""
+    rec = tq.current_dispatch(task)
+    return rec.get("dispatch_id") if isinstance(rec, dict) else None
+
+
+def build_push_prompt(task, cfg, dispatch_rec=None):
+    """拼工作节点任务指令：任务 prompt + worker 契约前言（借 Orca Worker contract）。
+
+    前言向 worker 声明 task_id / dispatch_id / 节点与「如何上报结局」，减少
+    跨节点接力时的歧义。`patrol.push_worker_preamble=false` 可关闭（只发 prompt）。
+    """
+    body = (task.get("prompt") or "")
+    if not cfg.patrol.get("push_worker_preamble", True):
+        return body
+    rec = dispatch_rec if isinstance(dispatch_rec, dict) else {}
+    lines = [body.rstrip(), "", "---",
+             "[opencode-tdd 派发契约]",
+             "task_id: %s" % (task.get("task_id") or ""),
+             "dispatch_id: %s" % (rec.get("dispatch_id") or ""),
+             "node: %s" % (rec.get("node") or ""),
+             "上报口径：干完了=succeeded（结果不佳把问题写进会话说明，别算失败）；",
+             "没能干完（拿不到仓库 / 权限不足 / 依赖缺失）=failed。",
+             "缺上下文需要人工决策时，在会话里写明问题与备选，不要卡在提问上等我。"]
+    return "\n".join(lines)
+
+
 def cmd_push(cfg, args):
     """主节点→工作节点任务分发。
 
     1. 定位账本目录（--task-dir > cfg.task_dir > "docs/tdd"）
     2. 按 push_sync 模式 git pull（失败仅告警）
     3. 加载任务账本（--push-file 给定时只读该文件）
-    4. 先收结果：dispatched 任务 → get_session 查 outcome → done/failed/保持 dispatched
-    5. pending_for(按 --role 过滤)
-    6. 枚举候选节点 running 会话 → free_slots（--dry-run 也枚举但不写盘）
-    7. 循环 pick_node：全满跳过；否则 create_session + send_prompt → transition(dispatched, …)
+    4. pending_for(按 --role 过滤)——收结果之前先取，失败回 ready 的任务下一轮再派
+    5. 先收结果：dispatched 任务 → get_session 查 outcome → record_worker_done
+       （按 dispatch_id 幂等，恰好一次）；failed 且配置允许时按熔断次数回 ready
+    6. 枚举候选节点 running 会话 → free_slots（并发位取「节点运行会话」与
+       「账本活跃派发」较大值；节点连接失败仍记账本侧，避免把它当成全空节点）
+    7. 循环 pick_node：全满跳过；否则 create_session + send_prompt（含 worker
+       契约前言）→ new_dispatch 登记派发记录 → transition(dispatched, …)；
+       节点连接失败则本轮拉黑该节点
     8. save_tasks（--dry-run 跳过；--push-file 写回对应文件）
     9. 按 push_sync 模式 git commit（--push-file 只 add 该文件）
     10. 打印摘要
@@ -2027,8 +2069,18 @@ def cmd_push(cfg, args):
         ledger = tq.ledger_path(task_dir)
     tasks = tq.load_tasks(ledger)
 
-    # ---- 4. 先收结果：dispatched 任务查 session 结局 ----
+    # ---- 4. pending 任务（按 --role 过滤）----
+    # 收结果之前先取 pending：本轮失败回 ready 的任务不在本列表，下一轮再派
+    # （借 Orca「回 ready，由协调者决定」，避免失败任务同轮立刻抢槽位重试）。
+    pending = tq.pending_for(tasks, args.role)
+
+    # ---- 5. 先收结果：dispatched 任务查 session 结局 ----
+    # 收结果用 record_worker_done（按 dispatch_id 幂等，恰好一次）：stale 重试或
+    # 另一位 master 先落定，都不会重复计数或覆盖已有终局报告。
     collected = 0
+    requeued = 0
+    push_max_attempts = int(cfg.patrol.get("push_max_attempts") or 3)
+    push_requeue_on_failed = bool(cfg.patrol.get("push_requeue_on_failed", True))
     for task in tq.dispatched_for(tasks):
         sid = task.get("dispatch_session")
         node_name = task.get("dispatch_node")
@@ -2045,20 +2097,33 @@ def cmd_push(cfg, args):
         try:
             sess = cc.get_session(sid)
             outcome = _outcome_of(sess)
+            did = _current_dispatch_id(task)
+            summary = "%s「%s」outcome=%s" % (
+                node_name, (sess.get("title") or "")[:40], outcome or "?")
             if outcome in ("succeeded", "completed"):
-                tq.transition(task, "done", finished_at=now_m)
-                collected += 1
-            elif outcome == "failed":
-                tq.transition(task, "failed", finished_at=now_m)
-                collected += 1
-            # 其余保持 dispatched
+                # 干完了（结果不佳也写进 summary，不当失败）
+                if tq.record_worker_done(task, did, outcome, summary=summary, now_ms=now_m):
+                    collected += 1
+            elif outcome in ("failed", "error", "interrupted"):
+                # 没能干完 → 失败；熔断未到且配置允许时回 ready（下一轮重派）
+                if tq.record_worker_done(task, did, "failed", summary=summary, now_ms=now_m):
+                    collected += 1
+                    if (push_requeue_on_failed
+                            and int(task.get("attempts") or 0) < push_max_attempts):
+                        tq.requeue(task,
+                                    reason="outcome=%s（第 %d/%d 次，回 ready）"
+                                           % (outcome, int(task.get("attempts") or 0),
+                                              push_max_attempts),
+                                    now_ms=now_m)
+                        requeued += 1
+                        print("  [requeue] %s outcome=%s，回 ready（第 %d/%d 次）"
+                              % (task.get("task_id"), outcome,
+                                 int(task.get("attempts") or 0), push_max_attempts))
+            # 其余（outcome 非终态）保持 dispatched
         except Exception as e:
             print("[warn] 收结果失败 %s: %s" % (sid, str(e)[:80]))
         finally:
             node.close()
-
-    # ---- 5. pending 任务（按 --role 过滤）----
-    pending = tq.pending_for(tasks, args.role)
 
     # ---- 6. 枚举候选节点 running 会话 ----
     candidate_nodes = []
@@ -2071,25 +2136,35 @@ def cmd_push(cfg, args):
 
     running_map = {}
     for spec in candidate_nodes:
+        name = spec.get("name")
+        if not name:
+            continue
+        # 账本侧活跃派发：本轮已派发、但可能尚未出现在节点枚举里的会话也占位，
+        # 否则会超额派发（Orca：完成的 worker 不再占位；新派发立即计入）。
+        live = tq.ledger_active_count(tasks, name)
         node = Node(spec, cfg)
         cc = node.cc()
-        name = spec.get("name")
-        if not cc or not name:
+        if not cc:
             node.close()
+            running_map[name] = live
             continue
         try:
             sessions = node.list_sessions(limit=1000, since_ms=0)
-            running_map[name] = sum(1 for s in sessions if occupies_slot(s, now_m))
+            node_running = sum(1 for s in sessions if occupies_slot(s, now_m))
         except Exception:
-            running_map[name] = 0
+            # 节点连接失败：按账本侧活跃派发计，别把它当「全空」去抢派发
+            node_running = live
         node.close()
+        running_map[name] = max(node_running, live)
 
     # ---- 7. 循环 pick_node 派发 ----
     dispatched_count = 0
     skipped = 0
+    dead_nodes = set()  # 本轮连接失败/拉黑的节点（避免逐个任务白撞）
 
     for task in pending:
-        pick = tq.pick_node(candidate_nodes, running_map)
+        alive_nodes = [s for s in candidate_nodes if s.get("name") not in dead_nodes]
+        pick = tq.pick_node(alive_nodes, running_map)
         if pick is None:
             skipped += 1
             continue
@@ -2120,7 +2195,10 @@ def cmd_push(cfg, args):
             resp = cc.create_session(**kwargs)
             sid = resp.get("id") or (resp.get("data") or {}).get("id")
             if sid:
-                cc.send_prompt(sid, task.get("prompt", ""))
+                # 先登记派发记录（拿到 dispatch_id 供契约前言用），再发指令
+                rec = tq.new_dispatch(task, node_name, sid, now_ms=now_m)
+                prompt = build_push_prompt(task, cfg, dispatch_rec=rec)
+                cc.send_prompt(sid, prompt)
                 tq.transition(task, "dispatched",
                              dispatch_node=node_name, dispatch_session=sid,
                              dispatched_at=now_m)
@@ -2129,7 +2207,10 @@ def cmd_push(cfg, args):
             else:
                 skipped += 1
         except Exception as e:
-            print("[warn] 派发失败 %s: %s" % (task.get("task_id"), str(e)[:80]))
+            print("[warn] 派发失败 %s → %s: %s" % (task.get("task_id"), node_name, str(e)[:80]))
+            if _is_conn_error(e):
+                dead_nodes.add(node_name)
+                print("  [dead] 节点 %s 连接失败，本轮拉黑该节点" % node_name)
             skipped += 1
         finally:
             node.close()
@@ -2147,8 +2228,8 @@ def cmd_push(cfg, args):
             tq.git_commit(repo, "同步任务账本")
 
     # ---- 10. 摘要 ----
-    print("派发 %d | 收结果 %d | 跳过 %d | 账本 %s"
-          % (dispatched_count, collected, skipped, os.path.basename(ledger)))
+    print("派发 %d | 收结果 %d | 跳过 %d | 回 ready %d | 账本 %s"
+          % (dispatched_count, collected, skipped, requeued, os.path.basename(ledger)))
     return 0
 
 

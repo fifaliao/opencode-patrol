@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.3.0
+version: 1.4.0
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -65,22 +65,35 @@ usageExamples:
 | `stage` | string | TDD 阶段（GREEN / YELLOW / IMPL / RED 等），供 `--role` 按 `workbuddy_stages` 过滤 |
 | `owner_role` | string | 归属角色（`dev_lead` / `test_lead`），`--role` 按此过滤 |
 | `status` | string | 见下方状态机 |
-| `dispatch_node` | string | 派发到的工作节点名 |
-| `dispatch_session` | string | 派发创建的 opencode 会话 id |
-| `dispatched_at` | string | 派发时间（ISO 8601） |
+| `dispatches` | array | **派发记录**（Orca Dispatch）：每次派发一条 `{dispatch_id, task_id, node, session_id, attempt, status, worker_done, created_at}`。完成报告按 `dispatch_id` 幂等落定 |
+| `worker_done` | object | 终局报告（恰好一次）：`{dispatch_id, task_id, outcome, summary, files_modified, at}`；`outcome` = `succeeded/completed`（干完，结果不佳也写进 `summary`）或 `failed`（没能干完，可重试） |
+| `attempts` | int | 已派发次数（熔断计数：`push_max_attempts` 内可重排队） |
+| `dispatch_seq` | int | 派发自增序号（`dispatch_id` = `<task_id>#<seq>`） |
+| `gate` | object | 决策门（跨角色接力）：`{question, options, resolution, resolved_by, resolved_at}`；未决议时任务 `blocked` |
+| `note` | string | 无唤醒进度备注（≤500 字符，`task-update --note` 的借用法） |
+| `last_error` | string | 最近一次派发/收结果错误摘要 |
+| `dispatch_node` | string | 当前派发到的工作节点名（顶层冗余，兼容旧账本） |
+| `dispatch_session` | string | 当前派发创建的 opencode 会话 id（顶层冗余，兼容旧账本） |
+| `dispatched_at` | string | 当前派发时间（ISO 8601） |
 | `result` | string | 结果摘要（done/failed 时填写） |
 
 ### 状态机
 
 ```
-pending → dispatched → done/failed
+pending → dispatched → done/failed          # 常规派发→终态
+pending → failed（派发前取消）
+dispatched → pending（失败回 ready，熔断未到，可配）
+failed → pending（熔断未到，重排队）
+pending / dispatched → blocked → pending / dispatched   # 决策门
 ```
 
 - **pending**：待派发。`--push` 负载均衡到最空节点（空闲位 = `concurrency_limit` − 运行中会话数），经工作节点 HTTP API `create_session` + `send_prompt` 直接建会话分派，不访问工作节点文件系统。
-- **dispatched**：已派发，等待结果。每轮同时用 `get_session` 收结果。
-- **done / failed**：终态。`result` 字段记录结果摘要。
+- **dispatched**：已派发，等待结果。每轮同时用 `get_session` 收结果，经 `record_worker_done` 按 `dispatch_id` 幂等落定（stale 重试或另一位 master 先落定都不会重复计数或覆盖已有终局报告）。
+- **done / failed**：终态。`worker_done.outcome` 区分「干完（结果不佳也算 done，问题写进 `summary`）」与「没能干完（failed，可重排队）」；`result` 字段记录结果摘要。
+- **blocked**：任务被决策门挂起（`gate` 未决议），跨角色接力时由对端角色决议后解除。
 
 > 无 `running` 状态——派发即进入 `dispatched`，不重复派发。
+> `push_requeue_on_failed=true`（**默认**）时，`failed`（没能干完）任务在 `attempts < push_max_attempts` 内回 `pending` 下一轮重派；达到上限则保持终态 `failed`（熔断）。设 `false` 则失败即终态（不重试）。
 
 ## workbuddy 任务联动（自动发现，零配置）
 
@@ -268,6 +281,9 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `inspect_budget_secs` | 0 | `--inspect` 的整轮预算；缺省（0）沿用 `resume_budget_secs` |
 | `recent_window_min` | 10 | 近窗保护：近期有活动的会话一律不碰 |
 | `no_rate_limit_models` | `[]` | **保底模型**键列表（`providerID/modelID` 或裸 `modelID`）。这些模型在回退链选择时**永不因冷却被排除**——即使整条链其它模型都 429 冷却，仍能落到保底模型，避免「整链全冷却 → degraded」。默认空 = 不豁免（保持既有行为）；是否启用由配置显式声明。注意：保底模型**必须出现在该节点 `model_chain` / 供应商 `fallback_chain` 中**才会被选中。 |
+| `push_max_attempts` | `3` | `--push` 失败重试的熔断上限：`failed` 任务重排队到 `attempts` 达此数即保持终态 `failed`（配合 `push_requeue_on_failed` 生效）。 |
+| `push_requeue_on_failed` | `true` | `--push` 收结果遇 `failed`（没能干完）时，是否回 `pending` 下一轮重派（熔断未到）。默认 `true`；设 `false` 则失败即终态（不重试）。 |
+| `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径）。关闭则只发原 `prompt`。 |
 
 ### 角色 `roles`
 

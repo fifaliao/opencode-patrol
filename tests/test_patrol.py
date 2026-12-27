@@ -1676,6 +1676,82 @@ def test_task_queue_pick():
     check("空账本 pending_for → []", task_queue.pending_for([]) == [])
 
 
+# ============================================================ 30b. 派发记录 / worker_done / 决策门（Orca 派发模型）
+def test_task_queue_dispatch_model():
+    section("30b. 派发记录、worker_done 恰好一次、熔断重排队、决策门、账本活跃计数")
+
+    # -- 派发记录：new_dispatch 登记 + 自增序号/尝试数 --
+    t = task_queue.new_task("T1", "修好登录", "实现登录")
+    d1 = task_queue.new_dispatch(t, "nodeA", "ses_1", now_ms=1000)
+    check("new_dispatch 生成 dispatch_id", d1["dispatch_id"] == "T1#1", d1)
+    check("new_dispatch 状态 active", d1["status"] == "active", d1)
+    check("new_dispatch 记入顶层当前派发", t["dispatch_node"] == "nodeA"
+          and t["dispatch_session"] == "ses_1" and t["dispatched_at"] == 1000, t)
+    check("new_dispatch 自增 attempts/seq", t["attempts"] == 1 and t["dispatch_seq"] == 1, t)
+    d2 = task_queue.new_dispatch(t, "nodeB", "ses_2", now_ms=2000)
+    check("第二次派发序号+1", d2["dispatch_id"] == "T1#2" and t["attempts"] == 2, d2)
+    check("current_dispatch 取最近一次", task_queue.current_dispatch(t)["dispatch_id"] == "T1#2")
+    check("find_dispatch 按 id", task_queue.find_dispatch(t, "T1#1")["session_id"] == "ses_1")
+    check("find_dispatch 空回退最近一次", task_queue.find_dispatch(t, None)["dispatch_id"] == "T1#2")
+
+    # -- worker_done 恰好一次：stale 重试不覆盖 --
+    t2 = task_queue.new_task("T2", "t", "p")
+    task_queue.transition(t2, "dispatched")
+    task_queue.new_dispatch(t2, "nodeA", "ses_x", now_ms=1)
+    ok1 = task_queue.record_worker_done(t2, "T2#1", "succeeded", summary="done ok", now_ms=2)
+    check("record_worker_done succeeded → 任务 done", ok1 and t2["status"] == "done", t2)
+    check("worker_done 记在派发记录", task_queue.current_dispatch(t2)["worker_done"]["outcome"] == "succeeded")
+    ok2 = task_queue.record_worker_done(t2, "T2#1", "failed", summary="stale", now_ms=3)
+    check("重复 worker_done 返回 False（恰好一次）", ok2 is False, ok2)
+    check("stale 重试不覆盖已落定结局", task_queue.current_dispatch(t2)["worker_done"]["outcome"] == "succeeded")
+    check("任务状态不被 stale 重试改写", t2["status"] == "done", t2)
+
+    # -- succeeded 与 failed 语义分离 --
+    t3 = task_queue.new_task("T3", "t", "p")
+    task_queue.transition(t3, "dispatched")
+    task_queue.new_dispatch(t3, "nodeA", "ses_y", now_ms=1)
+    task_queue.record_worker_done(t3, "T3#1", "failed", summary="拿不到仓库", now_ms=2)
+    check("failed → 任务 failed（没能干完）", t3["status"] == "failed", t3)
+    check("failed 写 last_error", t3["last_error"] == "拿不到仓库", t3)
+
+    # -- 熔断重排队：failed → pending（保留 attempts）--
+    task_queue.requeue(t3, reason="再试", now_ms=3)
+    check("requeue failed → pending", t3["status"] == "pending" and t3["attempts"] == 1, t3)
+    check("requeue 记 last_error/reason", t3["last_error"] == "再试", t3)
+
+    # -- 账本活跃计数：只计未落定的活跃派发 --
+    tasks = []
+    for i, st in enumerate(["active", "done"]):
+        tt = task_queue.new_task("L%d" % i, "t", "p")
+        task_queue.transition(tt, "dispatched")
+        dd = task_queue.new_dispatch(tt, "nodeA", "ses_%d" % i, now_ms=1)
+        if st == "done":
+            task_queue.record_worker_done(tt, dd["dispatch_id"], "succeeded", now_ms=2)
+        tasks.append(tt)
+    check("ledger_active_count 只计未落定", task_queue.ledger_active_count(tasks, "nodeA") == 1, tasks)
+    check("ledger_active_count 其它节点为 0", task_queue.ledger_active_count(tasks, "nodeB") == 0)
+    check("ledger_active_count 空账本为 0", task_queue.ledger_active_count([], "nodeA") == 0)
+
+    # -- 决策门：建门挂起 blocked；首个决议生效；冲突返回 False --
+    tg = task_queue.new_task("TG", "t", "p")
+    gate = task_queue.gate_create(tg, "合并共享按钮改动?", ["yes", "no"], by="dev_lead", now_ms=1)
+    check("gate_create 挂起为 blocked", tg["status"] == "blocked" and tg["gate"] is gate, tg)
+    check("gate_create 记录问题与备选", gate["question"].startswith("合并") and gate["options"] == ["yes", "no"], gate)
+    check("gate_resolve 首个决议生效", task_queue.gate_resolve(tg, "yes", by="test_lead", now_ms=2) is True, tg)
+    check("gate_resolve 同值重放幂等", task_queue.gate_resolve(tg, "yes", by="test_lead", now_ms=3) is True, tg)
+    check("gate_resolve 冲突返回 False（answer_conflict）", task_queue.gate_resolve(tg, "no", now_ms=4) is False, tg)
+    check("决议保留首个", tg["gate"]["resolution"] == "yes", tg)
+    check("gate_resolve 后可解除 blocked", task_queue.transition(tg, "pending") is not None, tg)
+
+    # -- 进度备注：≤500 字符截断 --
+    tn = task_queue.new_task("TN", "t", "p")
+    short = task_queue.set_note(tn, "进行到 40%", now_ms=1)
+    check("set_note 短备注原样", short == "进行到 40%" and tn["note"] == "进行到 40%", tn)
+    long_note = task_queue.set_note(tn, "x" * 600, now_ms=2)
+    check("set_note 超长截断到 500", len(long_note) == 500, len(long_note))
+    check("set_note 记录 note_at", tn["note_at"] == 2, tn)
+
+
 # ============================================================ 31. git 同步助手
 def test_task_queue_git():
     section("31. git 同步助手（可注入 fake git）")
@@ -1799,7 +1875,7 @@ def test_push_end_to_end():
 
 # ============================================================ 34. --push 收结果
 def test_push_collect_result():
-    section("34. --push 收结果（dispatched → done/failed）")
+    section("34. --push 收结果（succeeded→done；failed→回 ready，默认重试）")
     STATE.reset()
     STATE.sessions = [
         mk("ses_ok", "成功任务", "succeeded", AXON_DEEPSEEK),
@@ -1823,9 +1899,78 @@ def test_push_collect_result():
 
     t2 = {t["task_id"]: t for t in task_queue.load_tasks(ledger)}
     check("succeeded → done", t2.get("T_OK", {}).get("status") == "done", t2.get("T_OK"))
-    check("failed → failed", t2.get("T_BAD", {}).get("status") == "failed", t2.get("T_BAD"))
+    # 默认 push_requeue_on_failed=true：failed（没能干完）→ 回 ready（下一轮重派，熔断未到）
+    check("failed → 回 ready（pending）", t2.get("T_BAD", {}).get("status") == "pending",
+          t2.get("T_BAD"))
+    check("worker_done 已落定为 failed（恰好一次）",
+          (t2.get("T_BAD", {}).get("worker_done") or {}).get("outcome") == "failed",
+          t2.get("T_BAD"))
+    check("attempts 保留供熔断计数", t2.get("T_BAD", {}).get("attempts") == 1, t2.get("T_BAD"))
     check("收结果摘要计数", "收结果 2" in out, out[-300:])
     check("无新派发（已无 pending）", len(actions(STATE.log, "create_session")) == 0)
+
+
+# ============================================================ 34b. --push 派发记录 + worker 契约前言
+def test_push_dispatch_record_and_preamble():
+    section("34b. --push 派发记录登记 + worker 契约前言（Orca Dispatch / Worker contract）")
+    STATE.reset()
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    task = task_queue.new_task("T1", "修好登录", "实现登录", owner_role="dev_lead")
+    task_queue.save_tasks(ledger, [task])
+
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d, "--push-sync", "none", "--role", "dev_lead"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    t2 = task_queue.load_tasks(ledger)[0]
+    recs = t2.get("dispatches") or []
+    check("派发记录已登记", len(recs) == 1, t2)
+    if recs:
+        check("派发记录含 dispatch_id / 节点 / 会话", recs[0]["dispatch_id"] == "T1#1"
+              and recs[0]["node"] == "mock" and recs[0]["status"] == "active", recs[0])
+    check("任务记派发序号/尝试数", t2.get("dispatch_seq") == 1 and t2.get("attempts") == 1, t2)
+    prompts = actions(STATE.log, "send_prompt")
+    check("已发指令", len(prompts) == 1, prompts)
+    if prompts:
+        text = prompts[0].get("text") or ""
+        check("契约前言含派发标记", "[opencode-tdd 派发契约]" in text, text[:120])
+        check("契约前言含 task_id / dispatch_id", "task_id: T1" in text and "dispatch_id: T1#1" in text, text[:160])
+    check("返回码 0", rc == 0, rc)
+
+
+# ============================================================ 34c. --push 失败回 ready（熔断未到，可配）
+def test_push_requeue_on_failed():
+    section("34c. --push failed → 回 ready（push_requeue_on_failed，熔断未到）")
+    STATE.reset()
+    STATE.sessions = [mk("ses_bad2", "失败任务", "failed", AXON_DEEPSEEK)]
+    d = fresh_dir()
+    cfg = make_cfg(d, patrol={"push_requeue_on_failed": True, "push_max_attempts": 3})
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    t_bad = task_queue.new_task("T_BAD", "失败", "p", owner_role="dev_lead")
+    task_queue.transition(t_bad, "dispatched", dispatch_node="mock", dispatch_session="ses_bad2")
+    task_queue.save_tasks(ledger, [t_bad])
+
+    args = patrol.build_parser().parse_args(["--push", "--task-dir", d, "--push-sync", "none"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    out = buf.getvalue()
+
+    t2 = task_queue.load_tasks(ledger)[0]
+    check("failed → 回 ready（pending）", t2.get("status") == "pending", t2)
+    check("attempts 保留供熔断计数", t2.get("attempts") == 1, t2)
+    check("worker_done 已落定为 failed（恰好一次）",
+          (t2.get("worker_done") or {}).get("outcome") == "failed", t2.get("worker_done"))
+    check("回 ready 输出", "[requeue]" in out, out[-300:])
+    check("回 ready 摘要计数", "回 ready 1" in out, out[-300:])
+    check("返回码 0", rc == 0, rc)
 
 
 # ============================================================ 35. --push --dry-run 只读
@@ -1933,11 +2078,14 @@ def main():
     test_task_queue_ledger()
     test_task_queue_state()
     test_task_queue_pick()
+    test_task_queue_dispatch_model()
     test_task_queue_git()
 
     test_cli_push_args()
     test_push_end_to_end()
     test_push_collect_result()
+    test_push_dispatch_record_and_preamble()
+    test_push_requeue_on_failed()
     test_push_dry_run_readonly()
     test_push_single_file()
     test_push_cli_main()
