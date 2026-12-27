@@ -1,5 +1,12 @@
 # Changelog — opencode-tdd
 
+## 1.6.0 — 2026-12-27（技能自升级：调用技能时检查并自动升级）
+
+- **调用即检查**：每次调用技能（`patrol.py` 任意命令）时，间隔节流地检查技能仓库是否有新版本——工作树干净则自动 `git pull --ff-only` 升级；有未提交改动则跳过（不覆盖本地工作）；`git fetch` 失败只告警。默认开启（`self_upgrade.check_on_run=true`），`--no-self-upgrade-check` 临时跳过，`--self-upgrade` 手动强制（不受节流）。
+- **配置**：新增 `self_upgrade` 块（`check_on_run` / `remote` / `interval_secs` / `auto_apply` / `fetch_timeout`）；`build_default_config` / `config.example.json` 同步。
+- **实现**：`_self_upgrade_check`（status→fetch→rev-list→ff-only pull，含脏树保护、节流状态存 `.git` 内不弄脏工作树）、`_self_upgrade_on_invoke`（`main()` 入口接入）、`cmd_self_upgrade`；`task_queue.run_git` 增 `timeout` 参数（默认 None 不变）。
+- **验证**：全量 **403 通过 / 0 失败**；新增组 43（调用即检查：自动升级/已最新/脏树保护/开关/非仓库）11 项、组 44（手动 `--self-upgrade`）5 项。
+
 ## 1.5.0 — 2026-12-27（自主任务分派智能体补全：定时分派 / 内容验证 / 拆解 / 自我完善）
 
 把 opencode-tdd 从「会话恢复 + 手工派发」补全为自主任务分派智能体：

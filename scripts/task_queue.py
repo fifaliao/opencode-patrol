@@ -401,16 +401,18 @@ def _normalize_result(result):
     raise TypeError("_normalize_result: 无法识别的返回值类型 %r" % type(result).__name__)
 
 
-def run_git(repo, args, git="git"):
+def run_git(repo, args, git="git", timeout=None):
     """在 repo 目录执行 git 命令，返回 (rc, stdout, stderr)。
 
-    git 为字符串：subprocess.run([git, "-C", repo] + args, check=False, capture_output=True, text=True)。
-    git 为 callable：调用 git(["-C", repo] + args) 并归一化结果。
+    git 为字符串：subprocess.run([git, "-C", repo] + args, check=False,
+    capture_output=True, text=True, timeout=timeout)。
+    git 为 callable：调用 git(["-C", repo] + args) 并归一化结果（忽略 timeout）。
     """
     cmd = ["-C", repo] + list(args)
     if callable(git):
         return _normalize_result(git(cmd))
-    proc = subprocess.run([git] + cmd, check=False, capture_output=True, text=True)
+    proc = subprocess.run([git] + cmd, check=False, capture_output=True, text=True,
+                          timeout=timeout)
     return proc.returncode, proc.stdout, proc.stderr
 
 

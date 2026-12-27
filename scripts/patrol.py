@@ -1883,6 +1883,13 @@ def build_default_config(install_mode, project_dir):
             "mode": "both",
             "push_task_dir": "",
         },
+        "self_upgrade": {
+            "check_on_run": True,
+            "remote": "origin/main",
+            "interval_secs": 3600,
+            "auto_apply": True,
+            "fetch_timeout": 15,
+        },
         "workbuddy": {
             "enabled": True,
             "scan_session_dirs": True,
@@ -2434,7 +2441,143 @@ def build_parser():
     ap.add_argument("--push-sync", choices=["none", "pull", "commit", "both"], default="both",
                     help="git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit）")
     ap.add_argument("--task-dir", default="", help="任务账本目录（默认 docs/tdd）")
+    ap.add_argument("--self-upgrade", action="store_true",
+                    help="手动检查技能仓库是否有新版本并自动 --ff-only 升级（不受间隔节流）")
+    ap.add_argument("--no-self-upgrade-check", action="store_true",
+                    help="本次调用跳过「调用即检查新版本」")
     return ap
+
+
+# ---------- 自升级：调用技能时检查新版本并自动升级 ----------
+
+def _self_upgrade_repo_root(start_dir):
+    """从 start_dir 向上找含 .git 的仓库根；找不到返回 ""。"""
+    d = os.path.abspath(start_dir or "")
+    for _ in range(8):
+        gitish = os.path.join(d, ".git")
+        if os.path.isdir(gitish) or os.path.isfile(gitish):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return ""
+        d = parent
+    return ""
+
+
+def _self_upgrade_state_path(repo_root):
+    """节流状态放 .git 内，不弄脏工作树。"""
+    gitdir = os.path.join(repo_root, ".git")
+    if os.path.exists(gitdir):
+        return os.path.join(gitdir, "opencode-tdd-self-upgrade.json")
+    return os.path.join(_HERE, "opencode-tdd-self-upgrade.json")
+
+
+def _self_upgrade_short_err(err):
+    s = " ".join(str(err or "").split())
+    return s[:120] or "未知错误"
+
+
+def _self_upgrade_record_state(path, now, behind):
+    """best-effort 写节流状态（写失败不影响流程）。"""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"last_check": now, "behind": behind}, f)
+    except Exception:
+        pass
+
+
+def _self_upgrade_cfg(cfg):
+    raw = cfg.raw if isinstance(cfg.raw, dict) else {}
+    su = raw.get("self_upgrade")
+    return su if isinstance(su, dict) else {}
+
+
+def _self_upgrade_check(cfg, repo_root, git="git", timeout=15, ignore_interval=False):
+    """检查技能仓库是否有新版本；干净则自动 --ff-only 升级。
+
+    返回状态消息（"" = 静默：已是最新或间隔未到）。任何失败只打印警告，
+    绝不影响主流程（不改配置、不抛异常）。
+    """
+    su = _self_upgrade_cfg(cfg)
+    remote = str(su.get("remote") or "origin/main")
+    if "/" not in remote:
+        return "[self-upgrade] remote 配置无效（需 <remote>/<branch>）：%s" % remote
+    rem, _, branch = remote.partition("/")
+    timeout = max(1, min(int(su.get("fetch_timeout") or 15), 30))
+    interval = max(0, int(su.get("interval_secs", 3600) or 0))
+    state_path = _self_upgrade_state_path(repo_root)
+    now = time.time()
+    last = 0.0
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            last = float((json.load(f) or {}).get("last_check") or 0)
+    except Exception:
+        last = 0.0
+    if not ignore_interval and interval and now - last < interval:
+        return ""
+    # 1) 脏树保护：有未提交改动就不拉（不覆盖本地工作）
+    rc, out, _err = tq.run_git(repo_root, ["status", "--porcelain"],
+                               git=git, timeout=timeout)
+    if rc != 0:
+        return "[self-upgrade] git status 失败，本轮跳过检查"
+    if (out or "").strip():
+        return "[self-upgrade] 本地有未提交改动，跳过自动升级（先提交或 stash）"
+    # 2) fetch（只更新远端跟踪分支，不动工作树）
+    rc, _o, err = tq.run_git(repo_root, ["fetch", rem], git=git, timeout=timeout)
+    if rc != 0:
+        return "[self-upgrade] 检查失败：%s" % _self_upgrade_short_err(err)
+    # 3) 是否落后远端
+    rc, out, err = tq.run_git(repo_root, ["rev-list", "--count", "HEAD..%s" % remote],
+                              git=git, timeout=timeout)
+    if rc != 0:
+        return "[self-upgrade] 检查失败：%s" % _self_upgrade_short_err(err)
+    behind = 0
+    try:
+        behind = int((out or "").splitlines()[0])
+    except Exception:
+        behind = 0
+    _self_upgrade_record_state(state_path, now, behind)
+    if behind <= 0:
+        return ""
+    if not su.get("auto_apply", True):
+        return "[self-upgrade] 落后 %d 个提交（%s），auto_apply=false 未自动升级" \
+               % (behind, remote)
+    rc, _o, err = tq.run_git(repo_root, ["pull", "--ff-only", rem, branch],
+                             git=git, timeout=timeout)
+    if rc != 0:
+        return "[self-upgrade] 落后 %d 个提交但 --ff-only 失败：%s" \
+               % (behind, _self_upgrade_short_err(err))
+    return "[self-upgrade] ✅ 已升级到 %s（+%d 提交）" % (remote, behind)
+
+
+def cmd_self_upgrade(cfg, args, git="git"):
+    """手动检查/升级（不受 interval 节流）。"""
+    repo_root = _self_upgrade_repo_root(os.path.dirname(_HERE))
+    if not repo_root:
+        print("❌ 技能目录不是 git 仓库（无法升级）")
+        return 1
+    print("技能仓库: %s" % repo_root)
+    msg = _self_upgrade_check(cfg, repo_root, git=git, ignore_interval=True)
+    print(msg or "[self-upgrade] 已是最新（%s）"
+          % (_self_upgrade_cfg(cfg).get("remote") or "origin/main"))
+    return 0
+
+
+def _self_upgrade_on_invoke(cfg, args, git="git"):
+    """调用技能时自动检查新版本（间隔节流；--no-self-upgrade-check 关闭）。"""
+    if os.environ.get("OPENCODE_TDD_SKIP_SELF_UPGRADE"):
+        return
+    if getattr(args, "no_self_upgrade_check", False) or getattr(args, "dry_run", False):
+        return
+    su = _self_upgrade_cfg(cfg)
+    if not su.get("check_on_run", True):
+        return
+    repo_root = _self_upgrade_repo_root(os.path.dirname(_HERE))
+    if not repo_root:
+        return
+    msg = _self_upgrade_check(cfg, repo_root, git=git)
+    if msg:
+        print(msg)
 
 
 def main(argv=None):
@@ -2458,6 +2601,11 @@ def main(argv=None):
         return cmd_init(opts)
 
     cfg = load_config(args.config, project_dir=(args.project or None))
+
+    if args.self_upgrade:
+        return cmd_self_upgrade(cfg, args)
+    # 调用即检查：间隔节流地检查技能仓库新版本，干净则自动 --ff-only 升级
+    _self_upgrade_on_invoke(cfg, args)
 
     if args.self_improve:
         return cmd_self_improve(cfg, args)

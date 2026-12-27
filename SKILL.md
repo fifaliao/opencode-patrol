@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.5.0
+version: 1.6.0
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -49,6 +49,8 @@ usageExamples:
 | 账本目录 | `--task-dir <dir>` | 任务账本目录（默认 docs/tdd） |
 | 拆解导入 | `--decompose <spec.json>` | 从 JSON 规格导入任务（LLM 拆解产物，可带 `depends_on`） |
 | 自我完善 | `--self-improve [--report-file <path>]` | 基于运行日志生成自我完善报告（只读，不改配置） |
+| 技能自升级 | `--self-upgrade` | 手动检查技能仓库是否有新版本并自动 `--ff-only` 升级（不受间隔节流） |
+| 跳过自升级 | `--no-self-upgrade-check` | 本次调用跳过「调用即检查新版本」（默认每次调用自动检查） |
 
 ## 任务账本（docs/tdd/tasks.json）
 
@@ -319,6 +321,18 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 `--print-automation` 按 `roles` 生成任务、按 `schedule` 生成 cron；`--schedule` 可临时覆盖。`mode`（`patrol`/`push`/`both`）决定 cron 是只恢复、只派发还是先恢复再派发；`push_task_dir` 为 `--push` 的账本目录（默认 `docs/tdd`）。`--automation-mode` / `--push-task-dir` 可临时覆盖。
 
 > **超时与预算**：自动化任务的 `timeout`（`--print-automation` 默认 `10 minutes`）必须**大于** `patrol.resume_budget_secs`（默认 300s）+ 每节点探测开销，否则任务会在预算内仍被超时杀掉。整轮预算由脚本内部强制——到点即停，绝不拖过自动化 `timeout`；节点过多时由 `per_node_budget_secs` 保证每个节点每轮都分到时间（不会让单节点饿死其它节点）。
+
+### 技能自升级 `self_upgrade`
+
+```json
+"self_upgrade": {"check_on_run": true, "remote": "origin/main",
+                 "interval_secs": 3600, "auto_apply": true, "fetch_timeout": 15}
+```
+
+每次**调用技能**（跑 `patrol.py` 任意命令）时自动检查是否有新版本：先 `git status --porcelain`（有未提交改动则跳过，不覆盖本地工作），再 `git fetch`，若落后 `remote` 且工作树干净则自动 `git pull --ff-only`。`interval_secs` 内只检查一次（节流，避免每次调用都 fetch）；`--no-self-upgrade-check` 可临时跳过；`--self-upgrade` 手动强制检查（不受节流）。`check_on_run=false` 完全关闭。
+
+> **自升级是 per-machine 的**：升级的是本机技能 git 仓库的工作树（junction 直接生效，`/reload` 或新会话读取新文件）。消费机需能连远端且仓库已配好；`git pull` 失败只告警，不中断当前命令。
+> **测试离线**：测试套件通过环境变量 `OPENCODE_TDD_SKIP_SELF_UPGRADE` 关闭此检查，保证全量测试不碰网络/真实仓库。
 
 ### workbuddy 任务发现 `workbuddy`
 

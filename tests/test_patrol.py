@@ -46,6 +46,10 @@ from local_db import LocalDB, TERMINAL_OUTCOMES  # noqa: E402
 import workbuddy  # noqa: E402
 import task_queue  # noqa: E402
 
+# 自升级检查会真的 fetch/pull 技能仓库 —— 测试套件保持离线：默认置跳过开关，
+# 仅组 43（直接调 _self_upgrade_on_invoke）临时解除并在结束后恢复。
+os.environ["OPENCODE_TDD_SKIP_SELF_UPGRADE"] = "1"
+
 NOW = int(time.time() * 1000)
 OLD = NOW - 60 * 60 * 1000          # 1 小时前（超近窗）
 MID = NOW - 20 * 60 * 1000          # 20 分钟前（midwork 空闲阈值内）
@@ -223,6 +227,8 @@ def make_cfg(tmpdir, **over):
                           "cooldown_seconds": 3600,
                           "fallback_chain": ["sensenova-6.8-flash-lite", "sensenova-6.7-flash-lite"]},
         },
+        "self_upgrade": {"check_on_run": False, "remote": "origin/main",
+                         "interval_secs": 0, "auto_apply": True, "fetch_timeout": 5},
         "global_model_chain": ["deepseek", "qwen"],
         "default_retry_in_place": True,
     }
@@ -2187,6 +2193,167 @@ def test_self_improve_report():
           and "自我完善" in open(rep, encoding="utf-8").read(), rep)
 
 
+# ============================================================ 43. 调用技能时自动检查新版本
+def test_auto_self_upgrade_on_invoke():
+    section("43. 调用技能时自动检查新版本并升级（脏树保护 + 间隔节流）")
+    import subprocess
+
+    _skip = os.environ.pop("OPENCODE_TDD_SKIP_SELF_UPGRADE", None)
+
+    def repo():
+        r = tempfile.mkdtemp()
+        subprocess.run(["git", "init", "-q", r], check=True)
+        subprocess.run(["git", "-C", r, "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", r, "config", "user.name", "t"], check=True)
+        open(os.path.join(r, "x.txt"), "w").write("x")
+        subprocess.run(["git", "-C", r, "add", "."], check=True)
+        subprocess.run(["git", "-C", r, "commit", "-q", "-m", "i"], check=True)
+        return r
+
+    def make_git(behind, clean=True):
+        calls = []
+
+        def g(cmd):
+            calls.append(list(cmd))
+            args = cmd[2:]
+            if args[:1] == ["status"]:
+                return 0, (" M x.txt\n" if not clean else ""), ""
+            if args[:1] == ["fetch"]:
+                return 0, "", ""
+            if args[:1] == ["rev-list"]:
+                return 0, "%d\n" % behind, ""
+            if args[:1] == ["pull"]:
+                return 0, "Already up to date.\n", ""
+            return 0, "", ""
+        return g, calls
+
+    d = fresh_dir()
+    su = {"check_on_run": True, "remote": "origin/main", "interval_secs": 0,
+          "auto_apply": True, "fetch_timeout": 5}
+    cfgp = write_cfg(d, make_cfg(d, self_upgrade=su))
+    r = repo()
+    old_here = patrol._HERE
+    patrol._HERE = os.path.join(r, "scripts")
+
+    # A) 有新版本 → 自动 pull --ff-only
+    g, calls = make_git(behind=2)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su}),
+            patrol.build_parser().parse_args(["--inspect"]), git=g)
+    out = buf.getvalue()
+    check("调用即检查：自动升级到新版本", "已升级" in out, out)
+    check("自动升级用 pull --ff-only", any(c[2:3] == ["pull"] for c in calls), calls)
+    check("自动升级先 fetch 再 rev-list", any(c[2:3] == ["fetch"] for c in calls)
+          and any(c[2:3] == ["rev-list"] for c in calls), calls)
+
+    # B) 已是最新 → 不拉、不打印
+    g2, calls2 = make_git(behind=0)
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su}),
+            patrol.build_parser().parse_args(["--inspect"]), git=g2)
+    check("已是最新不 pull", not any(c[2:3] == ["pull"] for c in calls2), calls2)
+    check("已是最新无升级提示", "已升级" not in buf2.getvalue(), buf2.getvalue())
+
+    # C) 脏树保护：有未提交改动则跳过
+    g3, calls3 = make_git(behind=3, clean=False)
+    buf3 = io.StringIO()
+    with contextlib.redirect_stdout(buf3):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su}),
+            patrol.build_parser().parse_args(["--inspect"]), git=g3)
+    check("脏树跳过升级", "未提交改动" in buf3.getvalue(), buf3.getvalue())
+    check("脏树不 pull", not any(c[2:3] == ["pull"] for c in calls3), calls3)
+
+    # D) check_on_run=false / --no-self-upgrade-check 关闭
+    su_off = dict(su)
+    su_off["check_on_run"] = False
+    g4, calls4 = make_git(behind=2)
+    buf4 = io.StringIO()
+    with contextlib.redirect_stdout(buf4):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su_off}),
+            patrol.build_parser().parse_args(["--inspect"]), git=g4)
+    check("check_on_run=false 不检查", not calls4, calls4)
+    check("check_on_run=false 无输出", buf4.getvalue() == "", buf4.getvalue())
+    g5, calls5 = make_git(behind=2)
+    buf5 = io.StringIO()
+    with contextlib.redirect_stdout(buf5):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su}),
+            patrol.build_parser().parse_args(["--inspect", "--no-self-upgrade-check"]), git=g5)
+    check("--no-self-upgrade-check 跳过", not calls5 and buf5.getvalue() == "", calls5)
+
+    # E) 非 git 仓库 / 非脚本目录 → 静默跳过
+    patrol._HERE = d  # fresh_dir 无 .git
+    buf6 = io.StringIO()
+    with contextlib.redirect_stdout(buf6):
+        patrol._self_upgrade_on_invoke(
+            patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()) | {"self_upgrade": su}),
+            patrol.build_parser().parse_args(["--inspect"]), git=g5)
+    check("非 git 仓库静默跳过", buf6.getvalue() == "", buf6.getvalue())
+    patrol._HERE = old_here
+    if _skip is not None:
+        os.environ["OPENCODE_TDD_SKIP_SELF_UPGRADE"] = _skip
+
+
+# ============================================================ 44. --self-upgrade 手动命令
+def test_self_upgrade_command():
+    section("44. --self-upgrade 手动检查/升级")
+    import subprocess
+
+    r = tempfile.mkdtemp()
+    subprocess.run(["git", "init", "-q", r], check=True)
+    subprocess.run(["git", "-C", r, "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", r, "config", "user.name", "t"], check=True)
+    open(os.path.join(r, "x.txt"), "w").write("x")
+    subprocess.run(["git", "-C", r, "add", "."], check=True)
+    subprocess.run(["git", "-C", r, "commit", "-q", "-m", "i"], check=True)
+    d = fresh_dir()
+    su = {"remote": "origin/main", "interval_secs": 3600, "auto_apply": True,
+          "fetch_timeout": 5}
+    cfgp = write_cfg(d, make_cfg(d, self_upgrade=su))
+    cfg = patrol.Config(json.loads(open(cfgp, encoding="utf-8").read()))
+    old_here = patrol._HERE
+    patrol._HERE = os.path.join(r, "scripts")
+
+    calls = []
+
+    def g(cmd):
+        calls.append(list(cmd))
+        a = cmd[2:]
+        if a[:1] == ["status"]:
+            return 0, "", ""
+        if a[:1] == ["fetch"]:
+            return 0, "", ""
+        if a[:1] == ["rev-list"]:
+            return 0, "5\n", ""
+        if a[:1] == ["pull"]:
+            return 0, "Already up to date.\n", ""
+        return 0, "", ""
+
+    args = patrol.build_parser().parse_args(["--self-upgrade"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_self_upgrade(cfg, args, git=g)
+    check("手动命令返回 0", rc == 0, rc)
+    check("手动命令打印技能仓库", "技能仓库" in buf.getvalue(), buf.getvalue())
+    check("手动命令打印已升级", "已升级" in buf.getvalue(), buf.getvalue())
+    check("手动命令忽略间隔节流（直接 pull）",
+          any(c[2:3] == ["pull"] for c in calls), calls)
+
+    # 非 git 仓库 → 返回 1
+    patrol._HERE = d  # fresh_dir 无 .git
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc2 = patrol.cmd_self_upgrade(cfg, args, git=g)
+    check("非 git 仓库返回 1", rc2 == 1, rc2)
+    patrol._HERE = old_here
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2239,6 +2406,8 @@ def main():
     test_push_content_verification()
     test_decompose_and_dependency()
     test_self_improve_report()
+    test_auto_self_upgrade_on_invoke()
+    test_self_upgrade_command()
 
     srv.shutdown()
     print("\n" + "=" * 56)

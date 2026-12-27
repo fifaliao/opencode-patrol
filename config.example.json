@@ -119,5 +119,13 @@
     "roles": ["dev_lead", "test_lead"],
     "mode": "both",
     "push_task_dir": ""
+  },
+  "self_upgrade": {
+    "_说明": "每次调用技能时检查是否有新版本（interval_secs 内只查一次），本地干净则自动 git pull --ff-only 升级。check_on_run=false 关闭；--no-self-upgrade-check 临时跳过；--self-upgrade 手动强制检查。",
+    "check_on_run": true,
+    "remote": "origin/main",
+    "interval_secs": 3600,
+    "auto_apply": true,
+    "fetch_timeout": 15
   }
 }
