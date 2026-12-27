@@ -2285,11 +2285,21 @@ def cmd_push(cfg, args):
             node.close()
 
     # ---- 6. 枚举候选节点 running 会话 ----
+    # 候选节点按角色范围过滤：dev_lead 只派 dev_lead 的节点，test_lead 只派
+    # test_lead 的节点。否则两条角色 cron（同一时刻触发）会同时看全量节点并
+    # 各自按「空位最多」抢派——同一节点被两进程并发派发，超过其并发上限。
+    role = cfg.role_spec(args.role) if args.role else {}
+    allowed_nodes = None
+    _sc = role.get("scope") or {}
+    if _sc.get("nodes"):
+        allowed_nodes = set(_sc["nodes"])
     candidate_nodes = []
     for spec in cfg.nodes:
         if not spec.get("enabled", True):
             continue
         if args.client and spec.get("name") != args.client:
+            continue
+        if allowed_nodes is not None and spec.get("name") not in allowed_nodes:
             continue
         candidate_nodes.append(spec)
 

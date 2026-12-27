@@ -2385,6 +2385,72 @@ def test_run_git_timeout_warns():
     check("超时返回告警而非异常", isinstance(msg, str) and "检查失败" in msg, msg)
 
 
+# ============================================================ 46. --push 候选节点按角色范围过滤
+def test_push_role_scope_nodes():
+    section("46. --push 候选节点按角色范围过滤（避免跨角色抢占并发位）")
+    STATE.reset()
+    d = fresh_dir()
+    # A(并发2) 与 B(并发10) 都空闲；B 空位更多 → 无角色过滤时 dev_lead 任务会抢到 B
+    nodes = [
+        {"name": "A", "scope": "remote", "base_url": "http://127.0.0.1:%d" % PORT,
+         "username": "opencode", "password": "x", "enabled": True, "concurrency_limit": 2},
+        {"name": "B", "scope": "remote", "base_url": "http://127.0.0.1:%d" % PORT,
+         "username": "opencode", "password": "x", "enabled": True, "concurrency_limit": 10},
+    ]
+    cfg = make_cfg(d, nodes=nodes)
+    cfg["roles"] = {
+        "dev_lead": {"name": "研发", "scope": {"nodes": ["A"], "agents": [], "directories": []}},
+        "test_lead": {"name": "测试", "scope": {"nodes": ["B"], "agents": [], "directories": []}},
+    }
+    cfgp = write_cfg(d, cfg)
+    ledger = os.path.join(d, "tasks.json")
+    t = task_queue.new_task("T_R", "角色任务", "p", owner_role="dev_lead")
+    task_queue.save_tasks(ledger, [t])
+
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d, "--push-sync", "none", "--role", "dev_lead"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = patrol.cmd_push(patrol.Config(cfg), args)
+    t2 = task_queue.load_tasks(ledger)[0]
+    check("dev_lead 任务只派到 A（不跨角色抢占 B 的空位）",
+          t2.get("dispatch_node") == "A", t2)
+    check("返回 0", rc == 0, rc)
+
+    # test_lead 同理：只派到 B
+    STATE.reset()
+    d2 = fresh_dir()
+    cfg2 = make_cfg(d2, nodes=nodes)
+    cfg2["roles"] = cfg["roles"]
+    cfgp2 = write_cfg(d2, cfg2)
+    ledger2 = os.path.join(d2, "tasks.json")
+    t3 = task_queue.new_task("T_T", "测试任务", "p", owner_role="test_lead")
+    task_queue.save_tasks(ledger2, [t3])
+    args2 = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d2, "--push-sync", "none", "--role", "test_lead"])
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        patrol.cmd_push(patrol.Config(cfg2), args2)
+    t4 = task_queue.load_tasks(ledger2)[0]
+    check("test_lead 任务只派到 B（不跨角色抢占 A）",
+          t4.get("dispatch_node") == "B", t4)
+
+    # 角色范围为空（单角色模式）→ 不限制候选节点
+    STATE.reset()
+    d3 = fresh_dir()
+    cfg3 = make_cfg(d3, nodes=nodes)
+    cfg3["roles"] = {"dev_lead": {"name": "研发", "scope": {"nodes": [], "agents": [], "directories": []}}}
+    cfgp3 = write_cfg(d3, cfg3)
+    ledger3 = os.path.join(d3, "tasks.json")
+    task_queue.save_tasks(ledger3, [task_queue.new_task("T_X", "x", "p", owner_role="dev_lead")])
+    args3 = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d3, "--push-sync", "none", "--role", "dev_lead"])
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg3), args3)
+    tx = task_queue.load_tasks(ledger3)[0]
+    check("角色范围空 → 可派到任一点（B 空位多）", tx.get("dispatch_node") == "B", tx)
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2440,6 +2506,7 @@ def main():
     test_auto_self_upgrade_on_invoke()
     test_self_upgrade_command()
     test_run_git_timeout_warns()
+    test_push_role_scope_nodes()
 
     srv.shutdown()
     print("\n" + "=" * 56)
