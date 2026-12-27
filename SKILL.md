@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.2.9
+version: 1.3.0
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复。"
@@ -267,6 +267,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `per_node_budget_secs` | 0 | 每节点时间份额；缺省（0）= 整轮预算 ÷ 启用节点数（下限 30s）。防某个会话巨多的节点独占整轮预算、饿死其它节点 |
 | `inspect_budget_secs` | 0 | `--inspect` 的整轮预算；缺省（0）沿用 `resume_budget_secs` |
 | `recent_window_min` | 10 | 近窗保护：近期有活动的会话一律不碰 |
+| `no_rate_limit_models` | `[]` | **保底模型**键列表（`providerID/modelID` 或裸 `modelID`）。这些模型在回退链选择时**永不因冷却被排除**——即使整条链其它模型都 429 冷却，仍能落到保底模型，避免「整链全冷却 → degraded」。默认空 = 不豁免（保持既有行为）；是否启用由配置显式声明。注意：保底模型**必须出现在该节点 `model_chain` / 供应商 `fallback_chain` 中**才会被选中。 |
 
 ### 角色 `roles`
 

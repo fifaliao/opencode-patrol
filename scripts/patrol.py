@@ -1095,11 +1095,32 @@ class Patroller:
         write_cooldown(cd, model_key(m_ref), until, reason, now)
         return until
 
+    def _no_rate_limit_keys(self):
+        """「不做 429 判断」的保底模型键集合（patrol.no_rate_limit_models，默认空=不豁免）。
+
+        这些模型在回退链选择时永不因冷却被排除：即使整条链其它模型都 429 冷却，
+        仍能落到保底模型，避免「整链全冷却 → degraded」。是否启用由配置显式声明。
+        """
+        raw = self.p.get("no_rate_limit_models") or []
+        keys = set()
+        for item in raw:
+            r = model_ref_from_str(item)
+            if r:
+                keys.add(model_key(r))
+        return keys
+
     def _next_fallback_model(self, node, provider, rule, now):
-        """按回退链取下一个非冷却模型；整链全冷却返回 (None, earliest_until)。"""
+        """按回退链取下一个非冷却模型；整链全冷却返回 (None, earliest_until)。
+
+        保底模型（no_rate_limit_models）跳过冷却判断——不做 429 判断，永远视为可用。
+        """
         refs = self._fallback_refs(node, provider, rule)
         available = node.available_models()  # 空集=按全可用
+        no_rl = self._no_rate_limit_keys()
         for ref in refs:
+            # 保底模型：不做 429 判断，永不因冷却被排除
+            if model_key(ref) in no_rl:
+                return ref, 0.0
             cooled, _u, _r = is_model_cooled(self.cooldowns, ref, now, node=node.name)
             if cooled:
                 continue
@@ -1848,7 +1869,7 @@ def build_default_config(install_mode, project_dir):
                    "session_enum_limit": 1000, "resume_budget_secs": 300,
                    "per_node_budget_secs": 0,
                    "recent_window_min": 10, "stall_attempts_max": 3,
-                   "transport_stall_attempts_max": 3},
+                   "transport_stall_attempts_max": 3, "no_rate_limit_models": []},
         "roles": dict(DEFAULT_ROLES),
         "vendor_rules": vendor_rules,
         "global_model_chain": ["deepseek", "qwen", "glm-5"],

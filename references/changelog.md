@@ -1,5 +1,17 @@
 # Changelog — opencode-tdd
 
+## 1.3.0 — 2026-12-25（保底模型 `no_rate_limit_models`：不做 429 判断）
+
+- **背景**：所有节点共用同一条回退链，链上模型逐个 429 冷却后，`_next_fallback_model` 会把整条链都判为不可用 → `degraded` 暂停，**即使链上还留着一个从不限流的保底模型（如 deepseek）**。需要「不做 429 判断」的保底模型，保证任何时刻都还有模型可换。
+- **新增配置 `patrol.no_rate_limit_models`**（默认 `[]`）：列出的模型（`providerID/modelID` 或裸 `modelID`）在回退链选择时**永不因冷却被排除**——即使整条链其它模型都冷却，仍能落到保底模型。
+- **实现**（`scripts/patrol.py`）：新增 `_no_rate_limit_keys()` 解析配置为模型键集合；`_next_fallback_model` 在遍历回退链时，命中保底键即直接返回该模型（跳过 `is_model_cooled` 判断）。
+- **语义与边界**：
+  - 默认空数组 = 不豁免，**不改变既有行为**（保留「整链全冷却 → degraded」的既有测试与语义）；是否启用由配置显式声明。
+  - 保底模型**必须出现在该节点 `model_chain` / 供应商 `fallback_chain` 中**才会被选中（只在遍历到的链上做豁免）。
+  - 保底模型**仍会被写入冷却账本**（真撞 429 时照样记冷却），只是不参与「选择时排除」的判断。
+- **验证**：整链全冷却场景仍选中保底模型 `axonhub/deepseek`；对照组（清空保底键）返回 `None` 走 `degraded`。全量测试 **309 通过 / 9 失败**（9 项为既有基线漂移，非本改动引入）。真机节点 248 恢复（预算 1800s）：`巡检 200 | 原地恢复 54 | 换链恢复 3 | 降级 0 | 跳过 32 | 失败 0`，3 次换链**全部落到保底 `axonhub/deepseek`**，验证机制实际生效。
+- **同步**：`config.example.json`（`patrol.no_rate_limit_models` 模板 + `_说明`）、`build_default_config()` 默认值、SKILL.md 运行参数表。
+
 ## 1.2.9 — 2026-12-24（新增 --push 主节点→工作节点任务分发）
 
 - **新增 `--push`**：主节点→工作节点任务分发。从 `docs/tdd/tasks.json`（经 git 同步的共享账本）读任务，**负载均衡到最空节点**（空闲位 = `concurrency_limit` − 运行中会话数），经工作节点 HTTP API `create_session` + `send_prompt` 直接建会话分派，不访问工作节点文件系统；每轮同时用 `get_session` 收结果（`dispatched → done/failed`）。状态机 `pending → dispatched → done/failed`（无 running 状态）。
