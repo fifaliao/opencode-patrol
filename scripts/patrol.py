@@ -1871,7 +1871,7 @@ def build_default_config(install_mode, project_dir):
                    "recent_window_min": 10, "stall_attempts_max": 3,
                    "transport_stall_attempts_max": 3, "no_rate_limit_models": [],
                    "push_max_attempts": 3, "push_requeue_on_failed": True,
-                   "push_worker_preamble": True},
+                   "push_worker_preamble": True, "push_dependency_gating": False},
         "roles": dict(DEFAULT_ROLES),
         "vendor_rules": vendor_rules,
         "global_model_chain": ["deepseek", "qwen", "glm-5"],
@@ -2077,6 +2077,53 @@ def build_push_prompt(task, cfg, dispatch_rec=None):
     return "\n".join(lines)
 
 
+def cmd_decompose(cfg, args):
+    """从 JSON 规格导入任务（LLM 拆解产物）：--decompose <spec.json>。
+
+    规格形如 {"tasks": [{task_id, title, prompt, owner_role, depends_on, ...}]}
+    或直接为任务数组。已存在的 task_id 跳过（幂等）。写回账本（--push-sync
+    none 时不提交 git）。任务拆解本身由带 LLM 的会话产出 JSON，本命令只做
+    确定性导入，不内置模型调用。
+    """
+    spec_path = args.decompose
+    if not spec_path or not os.path.exists(spec_path):
+        print("❌ --decompose 需要存在的规格 JSON 路径")
+        return 1
+    try:
+        with open(spec_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print("❌ 规格解析失败: %s" % e)
+        return 1
+    entries = data.get("tasks") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        print("❌ 规格须为 JSON 数组或含 tasks 数组")
+        return 1
+    task_dir = args.task_dir or getattr(cfg, "task_dir", "") or "docs/tdd"
+    ledger = tq.ledger_path(task_dir)
+    tasks = tq.load_tasks(ledger)
+    existing = {t.get("task_id") for t in tasks}
+    added = 0
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        tid = e.get("task_id") or e.get("id")
+        if not tid or tid in existing:
+            continue
+        t = tq.new_task(tid, e.get("title") or tid, e.get("prompt") or "",
+                        workdir=e.get("workdir"), agent=e.get("agent"),
+                        model=e.get("model"), stage=e.get("stage"),
+                        owner_role=e.get("owner_role"))
+        if e.get("depends_on"):
+            t["depends_on"] = e["depends_on"]
+        tasks.append(t)
+        existing.add(tid)
+        added += 1
+    tq.save_tasks(ledger, tasks)
+    print("拆解导入 %d 个任务 | 账本 %s" % (added, os.path.basename(ledger)))
+    return 0
+
+
 def cmd_push(cfg, args):
     """主节点→工作节点任务分发。
 
@@ -2119,6 +2166,9 @@ def cmd_push(cfg, args):
     # 收结果之前先取 pending：本轮失败回 ready 的任务不在本列表，下一轮再派
     # （借 Orca「回 ready，由协调者决定」，避免失败任务同轮立刻抢槽位重试）。
     pending = tq.pending_for(tasks, args.role)
+    if cfg.patrol.get("push_dependency_gating", False):
+        ready = {t["task_id"] for t in tq.ready_tasks(tasks)}
+        pending = [t for t in pending if t["task_id"] in ready]
 
     # ---- 5. 先收结果：dispatched 任务查 session 结局 ----
     # 收结果用 record_worker_done（按 dispatch_id 幂等，恰好一次）：stale 重试或
@@ -2325,6 +2375,7 @@ def build_parser():
     ap.add_argument("--clear-cooldowns", action="store_true", help="清空冷却账本（配合 --cooldowns）")
     # ---- --push 任务分发 ----
     ap.add_argument("--push-file", default="", help="只派发单任务文件（可选；缺省用账本 tasks.json）")
+    ap.add_argument("--decompose", default="", help="从 JSON 规格导入任务（LLM 拆解产物）")
     ap.add_argument("--push-sync", choices=["none", "pull", "commit", "both"], default="both",
                     help="git 同步模式：none/pull/commit/both（默认 both：先 pull 再 commit）")
     ap.add_argument("--task-dir", default="", help="任务账本目录（默认 docs/tdd）")
@@ -2352,6 +2403,9 @@ def main(argv=None):
         return cmd_init(opts)
 
     cfg = load_config(args.config, project_dir=(args.project or None))
+
+    if args.decompose:
+        return cmd_decompose(cfg, args)
 
     if args.push:
         return cmd_push(cfg, args)

@@ -147,6 +147,25 @@ def dispatched_for(tasks):
     return [t for t in tasks if isinstance(t, dict) and t.get("status") == "dispatched"]
 
 
+def ready_tasks(tasks):
+    """就绪任务 = status=="pending" 且依赖（depends_on）全部 done。
+
+    用于 --push 的可选依赖门控（push_dependency_gating=true）：只有依赖
+    全部完成的任务才进入派发候选，实现任务拆解后的拓扑排序。
+    """
+    by_id = {t.get("task_id"): t for t in tasks if isinstance(t, dict)}
+    out = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        if (t.get("status") or "") != "pending":
+            continue
+        deps = t.get("depends_on") or []
+        if all((by_id.get(d) or {}).get("status") == "done" for d in deps):
+            out.append(t)
+    return out
+
+
 # ============================================================ 派发记录（Orca Dispatch）
 def dispatch_id(task_id, seq):
     """派发记录 id：`<task_id>#<seq>`（可读、稳定，便于人工在 git 账本里核对）。"""

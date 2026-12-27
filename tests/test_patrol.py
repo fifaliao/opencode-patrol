@@ -2111,6 +2111,55 @@ def test_push_content_verification():
     check("验证失败打印 [verify]", "[verify]" in buf2.getvalue(), buf2.getvalue()[-200:])
 
 
+# ============================================================ 40. --decompose 导入 + 依赖门控
+def test_decompose_and_dependency():
+    section("40. --decompose 导入规格 + ready_tasks 依赖门控")
+    # A) ready_tasks：依赖未满足不就绪
+    ta = task_queue.new_task("A", "a", "p", owner_role="dev_lead")
+    task_queue.transition(ta, "dispatched")
+    task_queue.transition(ta, "done")
+    tb = task_queue.new_task("B", "b", "p", owner_role="dev_lead")
+    tb["depends_on"] = ["A"]
+    tc = task_queue.new_task("C", "c", "p", owner_role="dev_lead")
+    tc["depends_on"] = ["B"]
+    ready = {t["task_id"] for t in task_queue.ready_tasks([ta, tb, tc])}
+    check("ready_tasks：B 就绪、C 依赖未满足", ready == {"B"}, ready)
+
+    # B) --decompose 导入 JSON 规格
+    d = fresh_dir()
+    cfgp = write_cfg(d, make_cfg(d))
+    spec = os.path.join(d, "spec.json")
+    with open(spec, "w", encoding="utf-8") as f:
+        json.dump({"tasks": [
+            {"task_id": "D1", "title": "写测试", "prompt": "写单测", "owner_role": "dev_lead"},
+            {"task_id": "D2", "title": "实现", "prompt": "实现", "owner_role": "dev_lead",
+             "depends_on": ["D1"]},
+        ]}, f, ensure_ascii=False)
+    rc, out = run_patrol(cfgp, ["--decompose", spec, "--task-dir", d, "--push-sync", "none"])
+    check("导入返回 0", rc == 0, rc)
+    tasks = task_queue.load_tasks(os.path.join(d, "tasks.json"))
+    ids = {t["task_id"] for t in tasks}
+    check("导入两个任务", ids == {"D1", "D2"}, ids)
+    d2t = next(t for t in tasks if t["task_id"] == "D2")
+    check("依赖已写入", d2t.get("depends_on") == ["D1"], d2t)
+
+    # C) 依赖门控：未满足依赖的 pending 不派发
+    STATE.reset()
+    d3 = fresh_dir()
+    c3 = make_cfg(d3)
+    c3["patrol"]["push_dependency_gating"] = True
+    cfg3 = write_cfg(d3, c3)
+    ledger3 = os.path.join(d3, "tasks.json")
+    task_queue.save_tasks(ledger3, [ta, tb, tc])  # A done、B ready、C 依赖未满足
+    args = patrol.build_parser().parse_args(
+        ["--push", "--task-dir", d3, "--push-sync", "none", "--role", "dev_lead"])
+    buf3 = io.StringIO()
+    with contextlib.redirect_stdout(buf3):
+        patrol.cmd_push(patrol.Config(c3), args)
+    created = actions(STATE.log, "create_session")
+    check("仅派发 B（C 依赖未满足不派）", len(created) == 1, created)
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2161,6 +2210,7 @@ def main():
     test_push_cli_main()
     test_print_automation_modes()
     test_push_content_verification()
+    test_decompose_and_dependency()
 
     srv.shutdown()
     print("\n" + "=" * 56)
