@@ -1880,6 +1880,8 @@ def build_default_config(install_mode, project_dir):
             "enabled": True,
             "schedule": DEFAULT_AUTOMATION_SCHEDULE,
             "roles": ["dev_lead", "test_lead"],
+            "mode": "both",
+            "push_task_dir": "",
         },
         "workbuddy": {
             "enabled": True,
@@ -1931,19 +1933,34 @@ def cmd_init(opts):
     return 0
 
 
-def _automation_command(role_name, project_dir):
-    """生成 automation 任务的 shell 命令（绝对路径 + 角色/项目参数）。"""
+def _automation_command(role_name, project_dir, mode="both", task_dir=""):
+    """生成 automation 任务的 shell 命令（绝对路径 + 角色/项目/模式参数）。
+
+    mode: patrol=只恢复；push=只派发；both=先恢复再派发（默认）。
+    task_dir: --push 的账本目录（cfg.automation.push_task_dir）。
+    """
     script = os.path.join(_HERE, "patrol.py")
-    cmd = 'python "%s" --patrol --role %s' % (script, role_name)
+    base = 'python "%s"' % script
+    role_opt = ' --role %s' % role_name
     if project_dir:
-        cmd += ' --project "%s"' % _expand(project_dir)
-    return cmd
+        role_opt += ' --project "%s"' % _expand(project_dir)
+    parts = []
+    if mode in ("patrol", "both"):
+        parts.append(base + ' --patrol' + role_opt)
+    if mode in ("push", "both"):
+        push_cmd = base + ' --push' + role_opt
+        if task_dir:
+            push_cmd += ' --task-dir "%s"' % _expand(task_dir)
+        parts.append(push_cmd)
+    return " ; ".join(parts)
 
 
 def cmd_print_automation(cfg, opts):
     schedule = (opts.get("schedule") or (cfg.automation.get("schedule") if cfg else "")
                 or DEFAULT_AUTOMATION_SCHEDULE)
     project_dir = opts.get("project") or ""
+    mode = opts.get("automation_mode") or (cfg.automation.get("mode") if cfg else "") or "both"
+    task_dir = opts.get("push_task_dir") or (cfg.automation.get("push_task_dir") if cfg else "") or ""
     one = opts.get("role")
     if one:
         role_names = [one]
@@ -1954,9 +1971,9 @@ def cmd_print_automation(cfg, opts):
     for rn in role_names:
         role = cfg.role_spec(rn) if cfg else {}
         specs.append({
-            "name": "opencode-tdd:%s（%s）" % (rn, role.get("name") or rn),
+            "name": "opencode-tdd:%s:%s（%s）" % (mode, rn, role.get("name") or rn),
             "trigger": {"type": "cron", "cron": schedule},
-            "action": {"type": "shell", "command": _automation_command(rn, project_dir)},
+            "action": {"type": "shell", "command": _automation_command(rn, project_dir, mode, task_dir)},
             "timeout": "10 minutes",
         })
     print(json.dumps(specs, ensure_ascii=False, indent=2))
@@ -2256,6 +2273,10 @@ def build_parser():
                     help="安装模式：shared=共用（全局）/ project=项目自己用")
     ap.add_argument("--role", default="", help="以指定角色范围巡检（dev_lead / test_lead）")
     ap.add_argument("--schedule", default="", help="automation cron 表达式（默认每 2 小时）")
+    ap.add_argument("--automation-mode", choices=["patrol", "push", "both"], default="both",
+                    help="automation 任务模式（默认 both：先恢复再派发）")
+    ap.add_argument("--push-task-dir", default="",
+                    help="automation --push 的账本目录（默认 cfg.automation.push_task_dir）")
     ap.add_argument("--workbuddy", action="store_true", help="只处理 workbuddy 任务关联的会话")
     ap.add_argument("--no-workbuddy", action="store_true", help="禁用 workbuddy 任务发现")
     ap.add_argument("--client", default="", help="只处理指定节点名")
@@ -2288,6 +2309,7 @@ def main(argv=None):
         "clear": args.clear_cooldowns,
         "project": args.project, "install_mode": args.install_mode,
         "role": args.role, "schedule": args.schedule,
+        "automation_mode": args.automation_mode, "push_task_dir": args.push_task_dir,
         "workbuddy_only": args.workbuddy, "no_workbuddy": args.no_workbuddy,
     }
 

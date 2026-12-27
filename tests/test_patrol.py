@@ -2042,6 +2042,25 @@ def test_push_cli_main():
     check("--push --dry-run 账本不变（dry-run 不写盘）", read_json(ledger) == before, read_json(ledger))
 
 
+# ============================================================ 38. --print-automation 模式扩展
+def test_print_automation_modes():
+    section("38. --print-automation 模式扩展（patrol/push/both）")
+    d = fresh_dir()
+    cfg = make_cfg(d)
+    cfg["automation"] = {"enabled": True, "schedule": "0 */2 * * *",
+                         "roles": ["dev_lead"], "mode": "both", "push_task_dir": "docs/tdd"}
+    cfgp = write_cfg(d, cfg)
+    for mode, want_patrol, want_push in [("patrol", True, False),
+                                         ("push", False, True),
+                                         ("both", True, True)]:
+        rc, out = run_patrol(cfgp, ["--print-automation", "--automation-mode", mode])
+        check("模式 %s 返回 0" % mode, rc == 0, rc)
+        check("模式 %s 命令含 --patrol" % mode, ("--patrol" in out) == want_patrol, out)
+        check("模式 %s 命令含 --push" % mode, ("--push" in out) == want_push, out)
+    rc, out = run_patrol(cfgp, ["--print-automation"])
+    check("默认 both 同时含 --patrol 与 --push", "--patrol" in out and "--push" in out, out)
+
+
 def main():
     global PORT, TMP
     srv, PORT = start_server()
@@ -2090,6 +2109,7 @@ def main():
     test_push_dry_run_readonly()
     test_push_single_file()
     test_push_cli_main()
+    test_print_automation_modes()
 
     srv.shutdown()
     print("\n" + "=" * 56)

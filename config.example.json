@@ -112,9 +112,11 @@
     }
   },
   "automation": {
-    "_说明": "由技能在首次使用时通过 automation 工具创建：每角色一条 cron，执行 python patrol.py --patrol --role <role>。",
+    "_说明": "由技能在首次使用时通过 automation 工具创建：每角色一条 cron。mode=both 先 --patrol（恢复）再 --push（派发）；mode 可为 patrol/push/both。push_task_dir 为 --push 账本目录。",
     "enabled": true,
     "schedule": "0 */2 * * *",
-    "roles": ["dev_lead", "test_lead"]
+    "roles": ["dev_lead", "test_lead"],
+    "mode": "both",
+    "push_task_dir": ""
   }
 }
