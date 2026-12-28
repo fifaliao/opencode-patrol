@@ -2514,9 +2514,9 @@ def test_requirement_intake():
         "dev_lead": {"name": "研发", "scope": {"nodes": ["A"], "agents": [], "directories": []}},
         "test_lead": {"name": "测试", "scope": {"nodes": ["A"], "agents": [], "directories": []}},
     }
-    cfg["requirement_source"] = {"enabled": True, "dir": "docs/requirements",
-                                 "commit_pattern": "需求|feat\\(req\\)",
-                                 "processed_subdir": "processed", "max_commits": 20}
+    cfg["requirement_source"] = {"enabled": True,
+                                  "commit_pattern": "需求|feat\\(req\\)",
+                                  "processed_subdir": "processed", "max_commits": 20}
 
     # 1) 扫描：普通提交不匹配，需求提交匹配且带文件
     commits = task_queue.scan_requirement_commits(repo, cfg["requirement_source"]["commit_pattern"], 20)
@@ -2527,6 +2527,8 @@ def test_requirement_intake():
     check("提交信息与哈希可读",
           commits and commits[0]["msg"].startswith("需求") and commits[0]["short"] == short,
           commits[0]["msg"] if commits else None)
+    check("需求目录从提交变更文件推导（不固定 docs/requirements）",
+          commits and commits[0]["req_dir"] == "docs/requirements", commits[0] if commits else None)
 
     # 2) 第一轮 --push：建 intake 任务并派发到 dev_lead 节点
     buf = io.StringIO()
@@ -2538,10 +2540,11 @@ def test_requirement_intake():
     check("建 1 个 intake 任务（rc=0）", rc == 0 and len(it) == 1, (rc, tasks))
     check("intake 归属 dev_lead 且已派发",
           it and it[0]["owner_role"] == "dev_lead" and it[0]["status"] == "dispatched", it)
-    check("intake 记录需求元数据（提交/文件/产物路径）",
+    check("intake 记录需求元数据（提交/文件/产物路径/需求目录）",
           it and it[0]["intake"]["short"] == short
           and any(f.endswith("csv-export.md") for f in it[0]["intake"]["files"])
-          and it[0]["intake"]["artifact"].endswith("%s-dev_lead.json" % short), it)
+          and it[0]["intake"]["dir"] == "docs/requirements"
+          and it[0]["intake"]["artifact"] == "docs/requirements/artifacts/%s-dev_lead.json" % short, it)
     prompt = " ".join(a.get("text", "") for a in actions(STATE.log, "send_prompt"))
     check("intake 指令含任务拆分职责与产物路径",
           ("拆分" in prompt) and (short in prompt) and ("artifacts" in prompt), prompt[:200])
@@ -2580,6 +2583,34 @@ def test_requirement_intake():
     check("intake 任务 done", mi["status"] == "done", mi["status"])
     mk_rel = os.path.join("docs", "requirements", "processed", "%s-dev_lead.json" % short)
     check("写已处理标记文件", os.path.exists(os.path.join(repo, mk_rel)), mk_rel)
+
+    # 5b) 需求目录不固定约定：需求提交改的是 src/ 下的文件 → 产物/标记也放 src/
+    repo5 = fresh_dir()
+    _git(repo5, "init", "-q")
+    _git(repo5, "config", "user.email", "tdd@local")
+    _git(repo5, "config", "user.name", "tdd")
+    os.makedirs(os.path.join(repo5, "src"))
+    with open(os.path.join(repo5, "src", "new-feature.md"), "w", encoding="utf-8") as f:
+        f.write("# 新功能\n")
+    _git(repo5, "add", "."); _git(repo5, "commit", "-q", "-m", "需求：新增登录流程")
+    _rc5, _out5, _e5 = task_queue.run_git(repo5, ["rev-parse", "HEAD"])
+    short5 = _out5.strip()[:8]
+    c5 = task_queue.scan_requirement_commits(repo5, "需求", 20)
+    check("需求目录从提交文件推导（src/，不固定 docs/requirements）",
+          c5 and c5[0]["req_dir"] == "src" and c5[0]["short"] == short5, c5)
+    task_dir5 = os.path.join(repo5, "docs", "tdd")
+    os.makedirs(task_dir5, exist_ok=True)
+    cfg5 = make_cfg(repo5, nodes=nodes)
+    cfg5["roles"] = cfg["roles"]
+    cfg5["requirement_source"] = dict(cfg["requirement_source"])
+    STATE.reset()
+    with contextlib.redirect_stdout(io.StringIO()):
+        patrol.cmd_push(patrol.Config(cfg5), patrol.build_parser().parse_args(
+            ["--push", "--task-dir", task_dir5, "--push-sync", "none", "--role", "dev_lead"]))
+    i5 = [t for t in task_queue.load_tasks(task_queue.ledger_path(task_dir5)) if t.get("kind") == "intake"]
+    check("非 docs/requirements 目录也建 intake 任务",
+          len(i5) == 1 and i5[0]["intake"]["dir"] == "src"
+          and i5[0]["intake"]["artifact"] == "src/artifacts/%s-dev_lead.json" % short5, i5)
 
     # 5) 已标记需求不再建 intake
     STATE.reset()

@@ -461,12 +461,29 @@ def git_sync(repo, mode, git="git"):
 
 
 # ============================================================ 需求 intake（git 提交源）
+def _derive_req_dir(files):
+    """从需求提交变更的文件推导需求目录：取第一个变更文件所在目录。
+
+    不固定 docs/requirements 之类的目录约定——需求内容 = 该提交变更的文件，
+    产物/已处理标记就放在这些文件所在的目录（<dir>/artifacts/、<dir>/processed/）。
+    无变更文件时返回空串（产物/标记落到仓库根）。
+    """
+    for f in (files or []):
+        f = (f or "").strip().replace("\\", "/")
+        if not f or f.endswith("/"):
+            continue
+        d = os.path.dirname(f)
+        if d:
+            return d
+    return ""
+
+
 def scan_requirement_commits(repo, pattern="需求", max_commits=50, git="git"):
-    """扫描 git 提交历史，返回需求变更提交（新→旧）：[{commit, short, msg, files}]。
+    """扫描 git 提交历史，返回需求变更提交（新→旧）：[{commit, short, msg, files, req_dir}]。
 
     判定：提交信息（subject）匹配 pattern（re.search；pattern 非法时退化为子串
-    匹配）。files 为该提交变更的文件相对路径（git show --name-only）。无 .git /
-    git 失败 → []。
+    匹配）。files 为该提交变更的文件相对路径（git show --name-only）；req_dir 为
+    从 files 推导的需求目录（产物/已处理标记放这里）。无 .git / git 失败 → []。
     """
     try:
         n = max(1, int(max_commits or 50))
@@ -498,7 +515,8 @@ def scan_requirement_commits(repo, pattern="需求", max_commits=50, git="git"):
                                         "--name-only", "--format=", commit], git=git)
         if rc2 == 0:
             files = [ln.strip() for ln in (out2 or "").splitlines() if ln.strip()]
-        rows.append({"commit": commit, "short": commit[:8], "msg": msg, "files": files})
+        rows.append({"commit": commit, "short": commit[:8], "msg": msg,
+                     "files": files, "req_dir": _derive_req_dir(files)})
     return rows
 
 

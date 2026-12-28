@@ -121,9 +121,8 @@
     "push_task_dir": ""
   },
   "requirement_source": {
-    "_说明": "新需求 intake（并入 --push，需 --role）：需求源 = git 提交——提交信息匹配 commit_pattern 即视为需求变更，需求内容 = 该提交变更的文件。enabled=false 默认关闭（--push 行为不变）。启用后 dev_lead intake 会话做任务拆分（产物 {\"tasks\":[...]}），test_lead 写用户场景+测试用例（产物 {\"scenarios\":[...],\"test_cases\":[...]}）；产物写 <dir>/artifacts/<short>-<role>.json 并由会话 git commit，--push 收结果时导入派生任务 + 写已处理标记 <dir>/processed/<short>-<role>.json。patrol.py 本身零 LLM。",
+    "_说明": "新需求 intake（并入 --push，需 --role）：需求源 = git 提交——提交信息匹配 commit_pattern 即视为需求变更，需求内容 = 该提交变更的文件。**需求目录不固定约定**：产物/已处理标记放在这些文件所在的目录（<dir>/artifacts/、<dir>/processed/，<dir> 由提交变更文件推导）。enabled=false 默认关闭（--push 行为不变）。启用后 dev_lead intake 会话做任务拆分（产物 {\"tasks\":[...]}），test_lead 写用户场景+测试用例（产物 {\"scenarios\":[...],\"test_cases\":[...]}）；产物写 <dir>/artifacts/<short>-<role>.json 并由会话 git commit，--push 收结果时导入派生任务 + 写已处理标记。patrol.py 本身零 LLM。",
     "enabled": false,
-    "dir": "docs/requirements",
     "commit_pattern": "需求|feat\\(req\\)|requirement",
     "processed_subdir": "processed",
     "max_commits": 50

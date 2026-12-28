@@ -5,12 +5,13 @@
 把「新需求 → 派发任务」的 intake 能力并入 `--push`（opt-in，`requirement_source.enabled`）：
 
 - **需求源 = git 提交**（用户明确）：提交信息（subject）匹配 `requirement_source.commit_pattern` 即视为需求变更，需求内容 = 该提交变更的文件（`git show --name-only`，`core.quotepath=off` 防中文路径转义）。已处理判定 = `<dir>/processed/<short>-<role>.json` 存在（用户选择移入 processed 子目录）。
+- **需求目录不固定约定**（用户明确）：产物与已处理标记放在**该提交变更文件所在的目录**（`<dir>/artifacts/<short>-<role>.json`、`<dir>/processed/<short>-<role>.json`，`<dir>` 由提交文件推导，不预先约定 `docs/requirements`）——需求内容 = 该提交变更的文件，放哪里跟着文件走。`requirement_source` 不再有 `dir` 配置项。
 - **角色 intake 任务**：`dev_lead` → 任务拆分（产 `{"tasks":[...]}`）；`test_lead` → 用户场景 + 测试用例（产 `{"scenarios":[...],"test_cases":[...]}`，导入取 `test_cases`，`scenarios` 只作元数据不建任务）。产物由带 LLM 的 intake 会话写入 `<dir>/artifacts/<short>-<role>.json` 并 `git commit`（前缀 `INTAKE:<short>`）；脚本只做确定性扫描/建任务/导入/派发——**`patrol.py` 仍零 LLM**。
 - **产物自动转测试任务**（用户选择）：收结果时先 `git pull` 拿产物，确定性导入派生任务（可带 `depends_on`/`verify`/`owner_role`，打 `run_id=REQ-<short>` 追溯需求，等价 Orca 的 Run 命名空间）+ 写已处理标记（`git add`，随 `--push` 提交步骤一并 commit）。产物缺失/无效 → `record_worker_done(failed)` → 熔断未到回 `pending` 重试，不写标记。
 - **接入点**：`cmd_push` 步骤 3.5（git pull 后、pending_for 前建 intake 任务）；步骤 5 收结果时导入产物+写标记；步骤 9 提交时一并 `git add` 标记（旧固定 `add tasks.json` 在账本于 `docs/tdd` 时加不到文件——`git_commit` 增 `paths` 参数按仓库根相对路径提交，默认行为不变）。
-- **配置**：新增 `requirement_source` 块（`enabled=false` opt-in / `dir` / `commit_pattern` / `processed_subdir` / `max_commits`）；`build_default_config` / `config.example.json` 同步；`--role` 为空或 `--push-file` 单文件模式跳过 intake。
+- **配置**：`requirement_source` 块（`enabled=false` opt-in / `commit_pattern` / `processed_subdir` / `max_commits`，**无 `dir`**）；`build_default_config` / `config.example.json` 同步；`--role` 为空或 `--push-file` 单文件模式跳过 intake。
 - **平台修复**：`task_queue.run_git` 固定 `encoding="utf-8", errors="replace"`（原 `text=True` 在 Windows 按 GBK 解码 git 中文输出 → `UnicodeDecodeError`，扫描静默返回空）。
-- **验证**：全量 **431 通过 / 0 失败**；新增组 47（需求 intake：扫描/建任务/幂等/产物导入/run_id/标记/双角色/test_cases 自动转测试任务/产物缺失回 ready/未启用不参与）20 项 + `git_commit(paths=...)` 多路径断言 3 项。组 45 `fake_run` mock 补 `**kwargs`（`run_git` 签名演进不再崩）。
+- **验证**：全量 **434 通过 / 0 失败**；新增组 47（需求 intake：扫描/建任务/幂等/产物导入/run_id/标记/双角色/test_cases 自动转测试任务/产物缺失回 ready/未启用不参与，需求目录从提交变更文件推导、含 src/ 非 docs/requirements 用例）23 项 + `git_commit(paths=...)` 多路径断言 3 项。组 45 `fake_run` mock 补 `**kwargs`（`run_git` 签名演进不再崩）。
 
 ## 1.6.0 — 2026-12-27（技能自升级：调用技能时检查并自动升级）
 

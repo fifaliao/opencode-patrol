@@ -1887,7 +1887,6 @@ def build_default_config(install_mode, project_dir):
         },
         "requirement_source": {
             "enabled": False,
-            "dir": "docs/requirements",
             "commit_pattern": "需求|feat\\(req\\)|requirement",
             "processed_subdir": "processed",
             "max_commits": 50,
@@ -2227,30 +2226,32 @@ def _intake_prompt(req, role, artifact_rel):
 def _intake_create(cfg, args, repo, tasks):
     """从 git 提交扫描新需求，为本角色建 intake 任务（幂等）。返回新建任务数。
 
-    需求源 = requirement_source.dir 所在仓库的提交历史；提交信息匹配
-    commit_pattern 即视为需求变更，需求内容 = 该提交变更的文件。已处理需求
-    有 <dir>/processed/<short>-<role>.json 标记，跳过。intake 任务走常规
+    需求源 = git 提交历史；提交信息匹配 commit_pattern 即视为需求变更，需求
+    内容 = 该提交变更的文件，需求目录从这些文件推导（不固定目录约定）。已处理
+    需求有 <dir>/processed/<short>-<role>.json 标记，跳过。intake 任务走常规
     状态机（pending→dispatched→done），产物在收结果时导入派生任务。
     """
     rs = cfg.requirement_source or {}
     role = args.role
     if not role or not rs.get("enabled"):
         return 0
-    req_dir = rs.get("dir") or "docs/requirements"
     sub = rs.get("processed_subdir") or "processed"
     pattern = rs.get("commit_pattern") or "需求"
     maxc = rs.get("max_commits") or 50
     existing = {t.get("task_id") for t in tasks}
-    markers = tq.read_intake_markers(repo, req_dir, sub)
     created = 0
     for req in tq.scan_requirement_commits(repo, pattern, maxc):
         key = (req["short"], role)
+        # 需求目录从提交变更的文件推导（不固定 docs/requirements 约定）：
+        # 产物/已处理标记放在这些文件所在的目录；已处理标记也按该目录读。
+        req_dir = req.get("req_dir") or ""
+        markers = tq.read_intake_markers(repo, req_dir, sub)
         if key in markers:
             continue
         tid = "INTAKE-%s-%s" % (req["short"], role)
         if tid in existing:
             continue
-        artifact = "%s/artifacts/%s-%s.json" % (str(req_dir).strip("/"), req["short"], role)
+        artifact = "%s/artifacts/%s-%s.json" % (req_dir.strip("/"), req["short"], role)
         t = tq.new_task(tid, "[需求] %s" % (req.get("msg") or req["short"])[:80],
                         _intake_prompt(req, role, artifact),
                         workdir=repo, agent=None, model=None, stage=None,
@@ -2333,7 +2334,7 @@ def _intake_write_marker(task, repo, cfg, now_m, imported_ids):
         "imported": imported_ids or [], "task_id": task.get("task_id"),
         "processed_at": now_m,
     }
-    return tq.write_intake_marker(repo, meta.get("dir") or rs.get("dir") or "docs/requirements",
+    return tq.write_intake_marker(repo, meta.get("dir") or "",
                                   meta.get("processed_subdir") or rs.get("processed_subdir") or "processed",
                                   marker)
 

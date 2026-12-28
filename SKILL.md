@@ -297,9 +297,8 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径）。关闭则只发原 `prompt`。 |
 | `push_dependency_gating` | `false` | `--push` 是否启用**依赖门控**：`pending` 任务仅当 `depends_on` 全部 `done` 才派发（拆解后的拓扑排序）。默认关闭 = 不依赖过滤（保持既有行为）。 |
 | `requirement_source.enabled` | `false` | 需求 intake 开关（opt-in）。默认关闭 = `--push` 不扫 git 提交、行为不变。 |
-| `requirement_source.dir` | `docs/requirements` | 需求目录：需求提交的产物/已处理标记都放这里（`<dir>/artifacts/`、`<dir>/processed/`）。 |
 | `requirement_source.commit_pattern` | `需求\|feat\\\\(req\\\\)\|requirement` | 提交信息（subject）匹配即视为需求变更（`re.search`）。 |
-| `requirement_source.processed_subdir` | `processed` | 已处理标记子目录（相对 `dir`）。 |
+| `requirement_source.processed_subdir` | `processed` | 已处理标记子目录（相对需求目录，需求目录由提交变更文件推导）。 |
 | `requirement_source.max_commits` | `50` | 扫描的提交历史条数上限。 |
 
 ### 角色 `roles`
@@ -334,13 +333,13 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 ### 需求 intake `requirement_source`
 
 ```json
-"requirement_source": {"enabled": false, "dir": "docs/requirements",
-                       "commit_pattern": "需求|feat\\(req\\)|requirement",
+"requirement_source": {"enabled": false, "commit_pattern": "需求|feat\\(req\\)|requirement",
                        "processed_subdir": "processed", "max_commits": 50}
 ```
 
-`--push` 内嵌的**新需求 intake**：需求源是 git 提交——提交信息（subject）匹配 `commit_pattern`（`re.search`；非法正则退化为子串匹配）即视为**需求变更**，需求内容 = 该提交变更的文件（`git show --name-only`）。`enabled=false`（默认）完全不参与，`--push` 行为不变；启用后需 `--role`（按角色分流），`--push-file` 单文件模式跳过 intake。
+`--push` 内嵌的**新需求 intake**：需求源是 git 提交——提交信息（subject）匹配 `commit_pattern`（`re.search`；非法正则退化为子串匹配）即视为**需求变更**，需求内容 = 该提交变更的文件（`git show --name-only`，`core.quotepath=off` 防中文路径转义）。`enabled=false`（默认）完全不参与，`--push` 行为不变；启用后需 `--role`（按角色分流），`--push-file` 单文件模式跳过 intake。
 
+- **需求目录不固定约定**：产物与已处理标记放在**该提交变更文件所在的目录**（`<dir>/artifacts/<short>-<role>.json`、`<dir>/processed/<short>-<role>.json`，`<dir>` 由提交文件推导，不预先约定 `docs/requirements`）。需求内容 = 该提交变更的文件，所以放哪里跟着文件走。
 - **角色分工**：`dev_lead` intake 会话做**任务拆分**（产物 `{"tasks":[...]}`）；`test_lead` intake 会话写**用户场景 + 测试用例**（产物 `{"scenarios":[...],"test_cases":[...]}`，导入取 `test_cases`，`scenarios` 只作元数据不建任务）。
 - **幂等**：intake 任务 `task_id = "INTAKE-<short>-<role>"`；已处理判定为 `<dir>/<processed_subdir>/<short>-<role>.json` 存在。同一需求+角色只处理一次。
 - **产物与派发**：intake 任务 `kind="intake"` 带 `intake={commit,short,msg,files,role,artifact,dir,processed_subdir}`，`workdir=repo`（worker 需在仓库内读文件 + 写产物 + git 提交）。产物由带 LLM 的 intake 会话写入 `<dir>/artifacts/<short>-<role>.json` 并 `git commit`（提交信息前缀 `INTAKE:<short>`）；`--push` 收结果时先 `git pull` 拿到产物，确定性导入派生任务（打 `run_id=REQ-<short>` 追溯需求）+ 写已处理标记（`git add`，随 `--push` 提交步骤一并 commit）。产物缺失/无效 → 视「没能干完」：`record_worker_done(failed)` → 熔断未到回 `pending` 重试，不写标记。
