@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.7.6
+version: 1.7.8
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复；从 git 提交读新需求（intake），由角色会话拆分/写用例后自动转成派发任务。"

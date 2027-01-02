@@ -1347,6 +1347,15 @@ class Patroller:
             except Exception:
                 # 查询状态失败时，保守地按原逻辑继续（不阻塞恢复）
                 pass
+            # 清理卡死的挂起/未收尾状态（本机 SQLite 可写）：否则新 prompt 只进收件箱
+            # 显示“待发送”，永远不会真正开始执行。
+            if node._db is not None and not self.opts.get("dry_run"):
+                try:
+                    if node._db.unstick_stale_session(sid):
+                        if self.opts.get("explain"):
+                            print("  [unstick] %s「%s」清理残留挂起状态/未完成消息后恢复" % (node.name, title))
+                except Exception:
+                    pass
 
         # 1) interrupted / midwork → 原地恢复
         if kind in ("interrupted", "midwork"):

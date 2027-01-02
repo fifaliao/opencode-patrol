@@ -1,5 +1,15 @@
 # Changelog — opencode-tdd
 
+## 1.7.8 — 2027-01-02（prompt 显式传 resume=true，修复消息只入队不执行）
+
+- **`OpenCodeClient.send_prompt` 显式传 `resume`**：v2 `POST /session/{id}/prompt` 的 `resume:false` 只把消息放进 session_inbox（界面显示“待发送”）而不启动 agent；此前 body 未带 `resume`，导致恢复指令只入队。现按方法参数显式传 `resume: bool`。
+- **验证**：全量 **439 通过 / 0 失败**。
+
+## 1.7.7 — 2027-01-02（自动清理卡死会话的挂起状态/未收尾消息）
+
+- **自动处理“待发送”卡死会话**：恢复前对本机会话检测 `time_suspended` 非空（残留认领），自动删除最后一条未完成的 assistant 消息及 parts、清空该会话收件箱、清除 `time_suspended` / `time_busy` / `doorbell` / `resume_attempts` / `idle_outcome`，使续做指令能真正启动执行。实现：`LocalDB.unstick_stale_session()` + `handle_session` 调用点。
+- **验证**：全量 **439 通过 / 0 失败**。
+
 ## 1.7.6 — 2027-01-02（保底模型传输超时不再冷却/换链，直接原地恢复）
 
 - **传输超时分支尊重 `patrol.no_rate_limit_models`**：保底模型（如 `axonhub/deepseek`）连续传输超时达到 `transport_stall_attempts_max` 后，不再写入冷却、不再换回退链，而是重置计数并直接原地恢复同一模型。

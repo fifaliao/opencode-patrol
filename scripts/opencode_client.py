@@ -331,6 +331,8 @@ class OpenCodeClient:
         except Exception:
             pass
         body = {"text": text}
+        # v2 prompt API: resume=false 只入队不启动；缺省行为不稳定，显式传布尔值
+        body["resume"] = bool(resume)
         if files:
             body["files"] = files
         if agents:

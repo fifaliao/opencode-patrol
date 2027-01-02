@@ -196,6 +196,45 @@ class LocalDB:
                 out.add(parent)
         return out
 
+    def unstick_stale_session(self, sid):
+        """清理卡死的会话执行状态（仅当 time_suspended 非空且 run 实际已不运行）。
+
+        场景：上一轮中断时留下未收尾的 assistant 消息，同时 time_suspended 未被释放，
+        导致新 prompt 只进 session_inbox 显示“待发送”而永不执行。
+        做法：删除最后一条未完成 assistant 消息及其 parts；清空该会话收件箱；
+        清除 time_suspended / time_busy / doorbell / resume_attempts / idle_outcome。
+        返回 True 表示做了清理。
+        """
+        con = None
+        try:
+            con = sqlite3.connect(self.path, timeout=10)
+            row = con.execute(
+                "SELECT time_suspended FROM session_v2 WHERE id=?", (sid,)).fetchone()
+            if not row or row[0] is None:
+                return False
+            last = con.execute(
+                "SELECT id, data FROM session_message WHERE session_id=? AND type='assistant'"
+                " ORDER BY seq DESC LIMIT 1", (sid,)).fetchone()
+            if last and '"completed"' not in (last[1] or ""):
+                con.execute("DELETE FROM session_part WHERE message_id=?", (last[0],))
+                con.execute("DELETE FROM part WHERE message_id=?", (last[0],))
+                con.execute("DELETE FROM session_message WHERE id=?", (last[0],))
+            con.execute("DELETE FROM session_inbox WHERE session_id=?", (sid,))
+            now_ms = int(__import__("time").time() * 1000)
+            con.execute(
+                "UPDATE session_v2 SET time_suspended=NULL, time_busy=NULL, resume_attempts=0,"
+                " doorbell=0, time_idle=?, idle_outcome=NULL WHERE id=?", (now_ms, sid))
+            con.commit()
+            return True
+        except sqlite3.Error:
+            return False
+        finally:
+            try:
+                if con is not None:
+                    con.close()
+            except Exception:
+                pass
+
     def health(self):
         return {"reachable": True, "version": "local-sqlite", "db": self.path}
 
