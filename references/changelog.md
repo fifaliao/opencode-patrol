@@ -1,5 +1,10 @@
 # Changelog — opencode-tdd
 
+## 1.7.9 — 2027-01-02（换链时真正切换会话模型）
+
+- **换链恢复真正切换模型**：`OpenCodeClient.set_session_model` 调用 v2 `POST /api/session/{id}/model`，`_switch_model` 在发送续做指令前先切换会话模型（失败时降级为仅发指令）；修复此前只写 journal、会话实际仍用旧模型（如 opencode free-limit 反复失败）的问题。
+- **验证**：全量 **439 通过 / 0 失败**。
+
 ## 1.7.8 — 2027-01-02（prompt 显式传 resume=true，修复消息只入队不执行）
 
 - **`OpenCodeClient.send_prompt` 显式传 `resume`**：v2 `POST /session/{id}/prompt` 的 `resume:false` 只把消息放进 session_inbox（界面显示“待发送”）而不启动 agent；此前 body 未带 `resume`，导致恢复指令只入队。现按方法参数显式传 `resume: bool`。

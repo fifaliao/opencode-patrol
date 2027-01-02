@@ -265,6 +265,13 @@ class OpenCodeClient:
     def interrupt(self, session_id):
         return self._request("POST", "/session/{id}/abort", id=session_id, body={})
 
+    def set_session_model(self, session_id, model):
+        """切换会话后续调用使用的模型（v2: POST /session/{id}/model）。"""
+        body = {"model": {"id": model.get("id"), "providerID": model.get("providerID")}}
+        if model.get("variant"):
+            body["model"]["variant"] = model.get("variant")
+        return self._request("POST", "/session/{id}/model", id=session_id, body=body)
+
     def session_status(self, session_id=None):
         data = None
         try:

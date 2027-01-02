@@ -1270,7 +1270,12 @@ class Patroller:
             self.stats["switched"] += 1
             return True
 
-        # 直接在原会话上发送续做指令（不派生子会话）
+        # 直接在原会话上发送续做指令（不派生子会话）：先真正切换会话模型，再续做
+        if hasattr(cc, "set_session_model"):
+            try:
+                cc.set_session_model(sid, next_ref)
+            except Exception:
+                pass  # 切换模型失败不阻塞续做（旧服务端可能无此接口）
         try:
             cc.send_prompt(sid, cont)
             print("  [ok] 换链恢复（原会话） %s「%s」: %s → %s"
