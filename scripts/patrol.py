@@ -761,6 +761,22 @@ class Node:
             return _http_error_text(self._cc, sid)
         return ""
 
+    def session_status(self, sid):
+        """返回会话实际运行状态：{"running": bool, ...}。
+
+        HTTP 节点委托给 OpenCodeClient.session_status（会从 /session/status 或
+        get_session 合成）；本地 SQLite 节点没有实时状态，返回 None（不跳过，
+        保守地按 classify_session 结果处理，避免阻塞本地恢复）。
+        """
+        if self._db is not None:
+            return None
+        if self.api_available():
+            try:
+                return self._cc.session_status(sid)
+            except Exception:
+                return None
+        return None
+
     def last_user_text(self, sid):
         if self._db is not None:
             return self._db.last_user_text(sid)
@@ -907,10 +923,20 @@ def occupies_slot(s, now_m):
     终态会话（failed/succeeded/interrupted…）已结束，不再占位——否则近期更新过
     时间戳的僵尸失败会话会把并发位全部占满、老失败会话永远排不上。近期终态会话
     已由 classify_session 的近窗保护单独跳过（不会被重复恢复），故无需在此计占。
+
+    非终态但久无更新（超过 recent 窗口）的会话同样不占位：API 对于已实际结束的
+    会话可能仍返回 status=busy 且不给 idle 时间戳，导致 is_running() 因 idle 缺失(0)
+    而永久返回 True。实证：节点 248 存在 outcome="" / status=busy 但 updated 在 2 天前
+    的会话，并发位被永久占满、新任务无法派发。
     """
     if _outcome_of(s) in TERMINAL_OUTCOMES:
         return False
-    return is_running(s)
+    if not is_running(s):
+        return False
+    upd = _ms_of(_time_of(s).get("updated"))
+    if upd and now_m - upd > _RECENT_WINDOW_MIN * 60 * 1000:
+        return False
+    return True
 
 
 def classify_session(s, now_m, min_idle_ms, recent_ms):
@@ -1203,6 +1229,12 @@ class Patroller:
 
     # ---------- 动作：换回退链模型恢复 ----------
     def _switch_model(self, node, s, m_ref, err_text, rule, provider, now):
+        """在原会话上直接换链恢复：不再派生子会话，直接向原会话发送续做指令。
+
+        由于 opencode 会话模型在创建时已绑定，send_prompt 不改变会话模型。
+        此处的“换链”含义为：在原会话上继续发送续做指令，并将模型切换
+        记录到 journal（from_model → to_model），供后续恢复参考。
+        """
         sid = s.get("id") or ""
         title = (s.get("title") or "")[:40]
         directory = ((s.get("location") or {}).get("directory") if isinstance(s.get("location"), dict) else None) or s.get("directory") or ""
@@ -1212,12 +1244,13 @@ class Patroller:
             self.stats["skipped"] += 1
             return False
 
-        # 若会话在 journal 已有派生，跳过换链（避免重复派生）——除非 --force
+        # 若会话在 journal 已有换链记录，跳过（避免重复换链）——除非 --force
         jkey_parent = "%s|%s" % (node.name, sid)
         sessions_j = self.journal.get("sessions") or {}
         if jkey_parent in sessions_j and not self.opts.get("force"):
-            print("  [skip] %s「%s」此前已换链派生（子会话 %s），跳过"
-                  % (node.name, title, (sessions_j[jkey_parent] or {}).get("child_sid", "?")))
+            prev = sessions_j[jkey_parent]
+            print("  [skip] %s「%s」此前已换链（%s→%s），跳过"
+                  % (node.name, title, prev.get("from_model", "?"), prev.get("to_model", "?")))
             self.stats["skipped"] += 1
             return False
 
@@ -1228,64 +1261,37 @@ class Patroller:
             self.stats["degraded"] += 1
             return False
 
+        cc = node.cc()
+        cont = self._continue_text(node, sid, title, directory)
+
         if self.opts.get("dry_run"):
-            print("  [dry-run] 换链恢复 %s「%s」: %s → %s（parentID 派生）"
+            print("  [dry-run] 换链恢复（原会话） %s「%s」: %s → %s"
                   % (node.name, title, model_key(m_ref) or "?", model_key(next_ref)))
             self.stats["switched"] += 1
             return True
 
-        cc = node.cc()
-        child_sid = ""
-        cont = self._continue_text(node, sid, title, directory)
-        wire = model_to_wire(next_ref)
-        parent_title = RESUME_CHILD_PREFIX + (s.get("title") or "resume")[:70]
-
-        # 优先 parentID 派生（继承父会话上下文）
+        # 直接在原会话上发送续做指令（不派生子会话）
         try:
-            info = cc.create_session(title=parent_title, model=wire, parent_id=sid,
-                                     directory=directory or None)
-            child_sid = _extract_session_id(info)
-            if child_sid:
-                cc.send_prompt(child_sid, cont)
-                print("  [ok] 换链恢复 %s「%s」: %s → %s（子会话 %s）"
-                      % (node.name, title, model_key(m_ref) or "?", model_key(next_ref), child_sid))
+            cc.send_prompt(sid, cont)
+            print("  [ok] 换链恢复（原会话） %s「%s」: %s → %s"
+                  % (node.name, title, model_key(m_ref) or "?", model_key(next_ref)))
         except Exception as e:
-            print("  [warn] parentID 派生失败（%s），降级新建会话+粘贴原指令" % str(e)[:80])
-            child_sid = ""
+            print("  [err] 换链恢复失败 %s「%s」: %s" % (node.name, title, str(e)[:100]))
+            self.stats["failed"] += 1
+            return False
 
-        # 降级：新建会话 + 粘贴原任务指令
-        if not child_sid:
-            try:
-                orig = node.last_user_text(sid)
-                info = cc.create_session(title=parent_title, model=wire, directory=directory or None)
-                child_sid = _extract_session_id(info)
-                if child_sid:
-                    cc.send_prompt(child_sid, cont)
-                    print("  [ok] 换链恢复(新建) %s「%s」: → %s（子会话 %s）"
-                          % (node.name, title, model_key(next_ref), child_sid))
-            except Exception as e:
-                print("  [err] 换链恢复失败 %s「%s」: %s" % (node.name, title, str(e)[:100]))
-                self.stats["failed"] += 1
-                return False
-
-        if child_sid:
-            sessions_j[jkey_parent] = {
-                "child_sid": child_sid,
-                "from_model": model_key(m_ref),
-                "to_model": model_key(next_ref),
-                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "title": title, "node": node.name,
-                "role": self.opts.get("role") or "",
-            }
-            self.journal["sessions"] = sessions_j
-            children = self.journal.get("children") or {}
-            children["%s|%s" % (node.name, child_sid)] = sid
-            self.journal["children"] = children
-            self._save_journal()
-            self.stats["switched"] += 1
-            return True
-        self.stats["failed"] += 1
-        return False
+        # 记录 journal：该会话已换链（from_model → to_model）
+        sessions_j[jkey_parent] = {
+            "from_model": model_key(m_ref),
+            "to_model": model_key(next_ref),
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "title": title, "node": node.name,
+            "role": self.opts.get("role") or "",
+        }
+        self.journal["sessions"] = sessions_j
+        self._save_journal()
+        self.stats["switched"] += 1
+        return True
 
     def _continue_text(self, node, sid, title, directory):
         """换链续做指令：优先粘贴原任务上下文，取不到用标题兜底。"""
@@ -1325,6 +1331,23 @@ class Patroller:
             self.stats["skipped"] += 1
             return
 
+        # 实际运行状态守卫：避免对正在执行中的会话重复恢复
+        # session_status 的 running 字段比 list_sessions 的 time 字段更准确。
+        # 实测：本机会话 ses_d45c39c9effeQVttrxz2pk0NEe 实际 running=true，但 classify_session
+        # 因 time 字段缺 idle 且 updated 超过 15 分钟，误判为 midwork，会尝试原地恢复一个
+        # 仍在执行的会话。此处在恢复前核实实际状态，running=true 则跳过。
+        if kind in ("interrupted", "midwork", "failed"):
+            try:
+                st = node.session_status(sid) or {}
+                if st.get("running"):
+                    if self.opts.get("explain"):
+                        print("  [skip] %s「%s」实际仍在运行（running=true），本轮跳过恢复" % (node.name, title))
+                    self.stats["skipped"] += 1
+                    return
+            except Exception:
+                # 查询状态失败时，保守地按原逻辑继续（不阻塞恢复）
+                pass
+
         # 1) interrupted / midwork → 原地恢复
         if kind in ("interrupted", "midwork"):
             self._resume_in_place(node, s, reason)
@@ -1345,6 +1368,14 @@ class Patroller:
                 prev = inplace.get(jkey) or {}
                 fails = int(prev.get("transport_attempts", 0) or 0)
                 max_fails = int(self.p.get("transport_stall_attempts_max", _TRANSPORT_INPLACE_MAX))
+                # 保底模型（no_rate_limit_models）不冷却、不换链：直接原地恢复并重置计数
+                if m_ref is not None and model_key(m_ref) in self._no_rate_limit_keys():
+                    if not self.opts.get("dry_run"):
+                        inplace[jkey] = dict(prev, transport_attempts=0)
+                        self.journal["inplace"] = inplace
+                        self._save_journal()
+                    self._resume_in_place(node, s, "传输层故障(保底模型不冷却，直接原地续做): " + err_text[:60])
+                    return
                 if max_fails > 0 and fails >= max_fails:
                     print("  [transport] %s「%s」连续 %d 次原地恢复仍传输超时，换回退链模型（不再原地重试同一模型）"
                           % (node.name, title, fails))
@@ -2088,7 +2119,13 @@ def build_push_prompt(task, cfg, dispatch_rec=None):
              "node: %s" % (rec.get("node") or ""),
              "上报口径：干完了=succeeded（结果不佳把问题写进会话说明，别算失败）；",
              "没能干完（拿不到仓库 / 权限不足 / 依赖缺失）=failed。",
-             "缺上下文需要人工决策时，在会话里写明问题与备选，不要卡在提问上等我。"]
+             "缺上下文需要人工决策时，在会话里写明问题与备选，不要卡在提问上等我。",
+             "",
+             "【分支与工作树规范（研发/测试负责人强制）】：",
+             "1. 任务必须在临时分支内执行，分支名建议 `task/<task_id>` 或 `task/<issue_number>`；",
+             "2. 完成后将临时分支合并到主分支（main/master/develop，以仓库实际为准）并提交；",
+             "3. 验证（运行测试/编译/检查）必须在主分支上进行；",
+             "4. 验证通过后，删除临时分支与关联的工作树（worktree），保持仓库干净。"]
     return "\n".join(lines)
 
 
@@ -2476,6 +2513,30 @@ def cmd_push(cfg, args):
             print("[warn] 收结果失败 %s: %s" % (sid, str(e)[:80]))
         finally:
             node.close()
+
+    # ---- 5.5 前置 patrol：在分派新任务前，先恢复节点中断的会话 ----
+    # 先检查已分派任务的完成情况（step 5 已收结果），再恢复节点所有中断的
+    # 会话（interrupted / midwork / failed），释放并发位，避免新任务被派发
+    # 到已满载的节点导致并发超过阈值。
+    if not args.dry_run:
+        push_opts = {
+            "client": args.client,
+            "since_hours": args.since_hours,
+            "limit": args.limit,
+            "dry_run": False,
+            "explain": args.explain,
+            "role": args.role,
+            "workbuddy_only": args.workbuddy,
+            "no_workbuddy": args.no_workbuddy,
+            "force": args.force,
+        }
+        _patroller = Patroller(cfg, push_opts)
+        _st = _patroller.run()
+        print("── [pre-patrol] 巡检 %d | 原地恢复 %d | 换链恢复 %d | 降级 %d | 跳过 %d | 失败 %d ──"
+              % (_st["sessions"], _st["resumed"], _st["switched"], _st["degraded"],
+                 _st["skipped"], _st["failed"]))
+    else:
+        print("[dry-run] 跳过前置 patrol 恢复，仅执行分派演练")
 
     # ---- 6. 枚举候选节点 running 会话 ----
     # 候选节点按角色范围过滤：dev_lead 只派 dev_lead 的节点，test_lead 只派

@@ -1,6 +1,6 @@
 ---
 name: opencode-tdd
-version: 1.7.0
+version: 1.7.6
 display_name: OpenCode 会话巡检与中断恢复
 display_name_en: OpenCode Session Patrol & Recovery
 description_zh: "巡检本地与远程 opencode 会话，自动恢复执行中断的任务，并可由主节点向工作节点分派任务；遇 429/限流按供应商规则用当前模型原地恢复或换回退链模型恢复；从 git 提交读新需求（intake），由角色会话拆分/写用例后自动转成派发任务。"
@@ -56,6 +56,31 @@ usageExamples:
 ## 任务账本（docs/tdd/tasks.json）
 
 `--push` 派发模式读写的共享任务账本，位于 git 仓库内的 `docs/tdd/tasks.json`（目录由 `--task-dir` / `cfg.task_dir` 指定，默认 `docs/tdd`）。研发负责人（`dev_lead`，管 local/iwntrue）与测试负责人（`test_lead`，管 etotem/189/248/204）共用同一文件，任务状态可交互。
+
+**`--push` 执行顺序（10 步）：**
+1. 定位账本目录（`--task-dir` > `cfg.task_dir` > `docs/tdd`）
+2. `git pull`（`--push-sync pull/both`，失败仅告警）
+3. 加载任务账本
+3.5 需求 intake（`requirement_source.enabled` 且 `--role` 且非 `--push-file`）
+4. 取 `--role` 过滤后的 `pending` 任务
+5. **先收结果**：`dispatched` 任务 → `get_session` 查 `outcome` → `record_worker_done`（`succeeded/completed→done`，其余→`failed`；`failed` 熔断未到回 `pending`）
+5.5 **前置 patrol（新）**：在分派新任务前，执行一次完整的会话检查与恢复（`Patroller.run()`）——检查已分派任务完成情况，恢复节点所有中断会话（`interrupted` / `midwork` / `failed`），释放并发位，避免新任务被派发到已满载节点导致并发超过阈值。`--dry-run` 时跳过前置 patrol。
+6. 枚举候选节点 running 会话，计算 `free_slots`
+7. 循环 `pick_node`：`create_session` + `send_prompt` 分派 → `new_dispatch` 登记 → `transition(dispatched)`
+8. `save_tasks`（`--dry-run` 跳过）
+9. `git commit`（`--push-sync commit/both`）
+10. 打印摘要
+
+### 临时分支与工作树规范（研发/测试负责人强制）
+
+研发负责人（`dev_lead`）与测试负责人（`test_lead`）派发任务时，工作节点必须遵守以下规范：
+
+1. **任务必须在临时分支内执行**，分支名建议 `task/<task_id>` 或 `task/<issue_number>`；
+2. **完成后将临时分支合并到主分支**（main/master/develop，以仓库实际为准）并提交；
+3. **验证（运行测试/编译/检查）必须在主分支上进行**；
+4. **验证通过后，删除临时分支与关联的工作树（worktree）**，保持仓库干净。
+
+该规范已写入 `--push` 的 worker 契约前言（`[opencode-tdd 派发契约]`），每次派发任务时自动附在指令末尾。可通过 `push_worker_preamble=false` 关闭前言（只发原 prompt）。
 
 ### 字段
 
@@ -294,7 +319,7 @@ python patrol.py --resume --switch-only       # 429 直接换回退链模型
 | `no_rate_limit_models` | `[]` | **保底模型**键列表（`providerID/modelID` 或裸 `modelID`）。这些模型在回退链选择时**永不因冷却被排除**——即使整条链其它模型都 429 冷却，仍能落到保底模型，避免「整链全冷却 → degraded」。默认空 = 不豁免（保持既有行为）；是否启用由配置显式声明。注意：保底模型**必须出现在该节点 `model_chain` / 供应商 `fallback_chain` 中**才会被选中。 |
 | `push_max_attempts` | `3` | `--push` 失败重试的熔断上限：`failed` 任务重排队到 `attempts` 达此数即保持终态 `failed`（配合 `push_requeue_on_failed` 生效）。 |
 | `push_requeue_on_failed` | `true` | `--push` 收结果遇 `failed`（没能干完）时，是否回 `pending` 下一轮重派（熔断未到）。默认 `true`；设 `false` 则失败即终态（不重试）。 |
-| `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径）。关闭则只发原 `prompt`。 |
+| `push_worker_preamble` | `true` | `--push` 派发的指令末尾是否附 **worker 契约前言**（`[opencode-tdd 派发契约]`：task_id / dispatch_id / 节点 / 上报口径 + 分支与工作树规范）。关闭则只发原 `prompt`。 |
 | `push_dependency_gating` | `false` | `--push` 是否启用**依赖门控**：`pending` 任务仅当 `depends_on` 全部 `done` 才派发（拆解后的拓扑排序）。默认关闭 = 不依赖过滤（保持既有行为）。 |
 | `requirement_source.enabled` | `false` | 需求 intake 开关（opt-in）。默认关闭 = `--push` 不扫 git 提交、行为不变。 |
 | `requirement_source.commit_pattern` | `需求\|feat\\\\(req\\\\)\|requirement` | 提交信息（subject）匹配即视为需求变更（`re.search`）。 |
@@ -412,7 +437,7 @@ workbuddy 已收口任务会话             → 跳过              → 确需�
 1. **写冷却**：解析错误文本的 `reset at XXX`（有则冷却到该时刻）；否则按 `vendor_rules[provider]` 的 `cooldown_until_next` / `cooldown_seconds`；都没有则内置兜底 1 小时。冷却按**节点**分块，到期自动解禁。
 2. **定策略**（`vendor_rules[provider].strategy`，可被 CLI 覆盖）：
    - `in_place`：**用当前模型直接恢复**——向原会话重发续做指令。
-   - `switch`：**换回退链的模型恢复**——按 `fallback_chain` 取下一个**非冷却且该实例真实提供**的模型，`create_session(parent_id=原会话, model=下一档)` 派生**继承父会话上下文**的子会话；派生失败降级为「新建会话 + 粘贴原任务指令」。
+   - `switch`：**换回退链的模型恢复**——按 `fallback_chain` 取下一个**非冷却且该实例真实提供**的模型，**直接在原会话上发送续做指令**，并将模型切换记录到 journal（`from_model → to_model`）。不派生子会话，避免会话树膨胀。
    - `in_place_then_switch`（默认）：先原地重试一次；若仍失败（恢复日志已记录原地尝试）→ 升级换链。
 3. **整链全冷却** → 降级暂停（记录最早解禁时间，不重试），下一轮自然重试。
 
@@ -421,11 +446,12 @@ workbuddy 已收口任务会话             → 跳过              → 确需�
 ## 防误伤与安全纪律
 
 - **近窗保护**：任何**近期有活动**（`recent_window_min`，默认 10 分钟）的会话一律不碰——可能是正在执行、刚恢复、或刚结束（`outcome` 未回写）。**实证**：当前正在运行巡检的会话 `outcome` 可能是陈旧 `failed`，若不加保护会被误判为可恢复而原地重发指令。
-- **槽位**：并发恢复上限 `concurrency_limit`，只统计**真正运行的非终态会话**；近期终态由近窗保护单独跳过，不占位（否则僵尸失败会话会占满并发位）。
-- **防重复派生**：恢复日志 `recovery_journal.json` 记录「父会话→子会话」；已派生的父会话跳过，派生出的子会话标题带 `↻resume:` 前缀、再次枚举时跳过（防无限嵌套）。`--force` 可忽略日志。
+- **槽位**：并发恢复上限 `concurrency_limit`，只统计**真正运行的非终态会话**；近期终态由近窗保护单独跳过，不占位（否则僵尸失败会话会占满并发位）。**非终态但久无更新（超过 `recent_window_min`）的会话同样不占位**——API 对已实际结束的会话可能仍返回 `status=busy` 且不给 `idle` 时间戳，导致 `is_running()` 因 `idle` 缺失(0) 永久返回 `True`（实测：节点 248 存在 `outcome=""` / `status=busy` 但 `updated` 在 2 天前的会话，并发位被永久占满）。
+- **运行中守卫**：对即将原地恢复的会话（`interrupted` / `midwork` / `failed`），先调用 `node.session_status(sid)` 核实实际 `running` 状态；`running=true` 则跳过恢复。**`session_status` 的 `running` 字段比 `list_sessions` 的 `time` 字段更准确**——实测本机会话因 `time` 缺 `idle` 被 classify 为 `midwork`，实际仍在执行，本守卫避免重复恢复正在运行的任务。
+- **防重复派生**：恢复日志 `recovery_journal.json` 记录「会话→换链模型」；已换链的会话跳过，防止重复换链。`--force` 可忽略日志。
 - **子会话已完成 → 父会话不再恢复**：父会话若**存在子会话 `succeeded`/`completed`**（如任务实际已由 subagent / 续做派生子完成），判父会话 `done` 跳过恢复。判定基于**会话树（DB 事实）**，不经 journal，故 `--force` / `--reset-journal` 也**不会**令其重新恢复——恢复一个已完成的任务没有意义，只会拿父会话旧模型再撞一次。
 - **原地恢复卡死守卫**：连续 `stall_attempts_max` 次原地恢复消息数无增长 → 判疑似卡死，跳过并转人工。
-- **传输超时换链守卫**：同一会话（同一模型）**原地恢复后仍传输超时**、累计达 `transport_stall_attempts_max`（默认 3）次 → 不再原地重试（原地恢复不换模型，会一直卡死在坏模型上），改**换回退链模型**派生子会话恢复。计数在 `recovery_journal.json` 的 `inplace` 条目 `transport_attempts` 字段跨轮累计，换链后由「防重复派生」接管。
+- **传输超时换链守卫**：同一会话（同一模型）**原地恢复后仍传输超时**、累计达 `transport_stall_attempts_max`（默认 3）次 → 不再原地重试（原地恢复不换模型，会一直卡死在坏模型上），改**换回退链模型**直接在原会话恢复。计数在 `recovery_journal.json` 的 `inplace` 条目 `transport_attempts` 字段跨轮累计，换链后由「防重复换链」接管。
 - **只读默认**：`--inspect`、`--resume --dry-run` 不写盘、不发指令。
 - **禁止破坏性操作**：本技能只通过 opencode API 发续做指令，**不触碰 git 工作树、不 `git clean -x/-X`、不 `rm -rf`、不直接改 opencode DB**。
 

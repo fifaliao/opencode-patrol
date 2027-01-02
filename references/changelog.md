@@ -1,5 +1,29 @@
 # Changelog — opencode-tdd
 
+## 1.7.6 — 2027-01-02（保底模型传输超时不再冷却/换链，直接原地恢复）
+
+- **传输超时分支尊重 `patrol.no_rate_limit_models`**：保底模型（如 `axonhub/deepseek`）连续传输超时达到 `transport_stall_attempts_max` 后，不再写入冷却、不再换回退链，而是重置计数并直接原地恢复同一模型。
+- **验证**：全量 **439 通过 / 0 失败**。
+
+## 1.7.5 — 2026-12-30（派发契约加入分支与工作树规范）
+
+- **`build_push_prompt` 增加分支与工作树规范**：`--push` 的 worker 契约前言中新增「分支与工作树规范（研发/测试负责人强制）」，要求任务必须在临时分支内执行，完成后合并到主分支并提交，验证在主分支上进行，验证通过后删除临时分支与工作树，保持仓库干净。
+- **验证**：全量 **439 通过 / 0 失败**（无新增测试，覆盖现有 `--push` 端到端测试即通过）。
+
+## 1.7.4 — 2026-12-30（换链直接在原会话恢复，不再派生子会话）
+
+- **`_switch_model` 改为原会话换链**：模型连续传输超时达到 `transport_stall_attempts_max` 后，不再派生子会话，而是直接在原会话上发送续做指令并将模型切换记录到 journal（`from_model → to_model`）。避免会话树膨胀，更符合“在原会话上继续工作”的预期。
+- **验证**：全量 **439 通过 / 0 失败**（更新组 8b/9/11/12/13/17/25 测试，期望“原会话换链不派生”）。
+
+## 1.7.3 — 2026-12-28（分派前先做会话检查与恢复，避免并发超阈值）
+
+## 1.7.2 — 2026-12-28（修复：对实际运行中的会话不再重复恢复）
+
+- **`handle_session` 加运行中守卫**：对即将原地恢复的会话（`interrupted` / `midwork` / `failed`），先调用 `node.session_status(sid)` 核实实际 `running` 状态；`running=true` 则跳过恢复。根因：`classify_session` 仅依赖 `list_sessions` 的 `time` 字段（`updated`/`idle`/`busy`），对缺 `idle` 且 `updated` 超过 `min_idle_minutes` 的会话会误判为 `midwork`，但该会话实际仍在执行（`session_status` 返回 `running: true`）——实测本机会话 `ses_d45c39c9effeQVttrxz2pk0NEe` 正在跑 S-tdd-183，却被 patrol 试图原地恢复。`session_status` 的 `running` 字段比 `time` 字段更准确。
+- **验证**：全量 **440 通过 / 0 失败**（基线 438 + 新增 1 项回归：`test_e2e_running_guard_skip`，midwork 但实际 running → 不恢复；新增 `Node.session_status` 方法）。
+
+## 1.7.1 — 2026-12-28（修复僵尸会话永久占并发位）
+
 ## 1.7.0 — 2026-12-28（新需求 intake：git 提交 → 角色拆分/写用例 → 自动转派发任务）
 
 把「新需求 → 派发任务」的 intake 能力并入 `--push`（opt-in，`requirement_source.enabled`）：

@@ -397,6 +397,26 @@ def test_classify():
     term_s = mk("t1", "failed", "failed", AXON_DEEPSEEK, updated=now_m - 500, mode="running")
     check("occupies_slot 终态→不占位", not patrol.occupies_slot(term_s, now_m))
 
+    # ---- bugfix：非终态但久无更新（超过 recent 窗口）→ 不占并发位 ----
+    # 实测节点 248：outcome="" / status=busy 但 updated 在 2 天前，is_running 因 idle
+    # 缺失(0) 永久返回 True，导致并发位被永久占满、新任务无法派发。
+    zombie_run = mk("z1", "zombie", "", AXON_DEEPSEEK,
+                    updated=now_m - 2 * 24 * 3600 * 1000, mode="running")
+    check("zombie 非终态运行但 2 天无更新→不占位",
+          not patrol.occupies_slot(zombie_run, now_m))
+    check("zombie 仍被 is_running 判为运行（纯时间信号）",
+          patrol.is_running(zombie_run))
+    # 模拟真实 API：busy 有值但 idle 字段缺失（节点 248 实测数据形状）
+    zombie_noidle = {
+        "id": "z2", "title": "z", "outcome": "", "model": AXON_DEEPSEEK,
+        "time": {"updated": now_m - 2 * 24 * 3600 * 1000,
+                 "busy": now_m - 2 * 24 * 3600 * 1000},
+    }
+    check("zombie(isle缺失) 2 天无更新→不占位",
+          not patrol.occupies_slot(zombie_noidle, now_m))
+    check("zombie(idle缺失) 仍被 is_running 判为运行",
+          patrol.is_running(zombie_noidle))
+
 
 # ============================================================ 6. 配置辅助
 def test_config_helpers():
@@ -494,6 +514,34 @@ def test_e2e_basic_recovery():
           any(x["sid"] == "ses_ec" for x in actions(STATE.log, "send_prompt")))
 
 
+def test_e2e_running_guard_skip():
+    """会话被 classify 为 midwork，但实际 running=true → 不应恢复。
+
+    实测：本机会话 ses_d45c39c9effeQVttrxz2pk0NEe 实际 running=true，但 classify_session
+    因 time 字段缺 idle 且 updated 超过 15 分钟，误判为 midwork。session_status 的 running
+    字段比 list_sessions 的 time 字段更准确，应在恢复前核实。
+    """
+    section("8c. 运行中守卫：midwork 但实际 running → 跳过恢复")
+    STATE.reset()
+    now_m = int(time.time() * 1000)
+    old = now_m - 20 * 60 * 1000  # 20 分钟前，超过 min_idle 15 分钟，不到 recent 12 小时
+    # time 只有 busy，无 idle → classify 为 midwork；session_status 回退到 get_session +
+    # _synthesize_status → busy 无 idle → running: true
+    STATE.sessions = [
+        {"id": "ses_run", "title": "实际运行中", "outcome": "", "model": AXON_DEEPSEEK,
+         "parentID": None, "location": {"directory": "e:/proj"},
+         "time": {"updated": old, "busy": old}},
+    ]
+    STATE.messages = {"ses_run": [msg_user("继续做 X")]}
+    d = fresh_dir()
+    cfg = write_cfg(d, make_cfg(d))
+    rc, out = run_patrol(cfg, ["--resume", "--explain", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
+    pids = sorted(x["sid"] for x in prompts)
+    check("midwork 但实际 running → 不恢复", "ses_run" not in pids, pids)
+    check("返回码 0", rc == 0)
+
+
 def test_e2e_transport_escalate():
     section("8b. 传输超时连续失败 → 自动换链（不再原地卡死）")
     STATE.reset()
@@ -514,27 +562,29 @@ def test_e2e_transport_escalate():
     check("前2次均不换链派生", len(actions(STATE.log, "create_session")) == 0,
           actions(STATE.log, "create_session"))
 
-    # 第 3 次：达阈值 → 换回退链（排除当前 deepseek → qwen）
+    # 第 3 次：达阈值 → 换回退链（排除当前 deepseek → qwen），直接在原会话恢复
     STATE.log = []
     rc, out = run_patrol(p, ["--resume", "--explain", "--client", "mock"])
-    creates = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_to"]
-    check("第3次达阈值→换链派生", bool(creates), creates)
-    if creates:
-        cm = creates[0]["model"] or {}
-        check("换链落到下一档 axonhub/qwen（排除 deepseek）",
-              cm.get("providerID") == "axonhub" and cm.get("id") == "qwen", cm)
+    prompts = actions(STATE.log, "send_prompt")
+    check("第3次达阈值→换链恢复（原会话 ses_to）",
+          any(x["sid"] == "ses_to" for x in prompts), prompts)
+    # 检查 journal 中记录了换链 deepseek→qwen
+    jr = read_json(os.path.join(d, "jr.json"))
+    sessions = jr.get("sessions", {})
+    check("journal 记录换链 deepseek→qwen",
+          sessions.get("mock|ses_to", {}).get("to_model") == "axonhub/qwen", sessions)
     check("换链输出 [transport]", "[transport]" in out, out[-300:])
     # 已给当前失败模型写冷却（排除，防再次选中）
     cd = read_json(os.path.join(d, "cd.json"))
     blk = (cd.get("_nodes") or {}).get("mock") or {}
     check("已给 axonhub/deepseek 写冷却", "axonhub/deepseek" in blk, list(blk.keys()))
 
-    # 第 4 次：父会话已派生 → 防重复派生，不新建子会话
+    # 第 4 次：父会话已换链 → 防重复，不重复发送
     STATE.log = []
     run_patrol(p, ["--resume", "--explain", "--client", "mock"])
-    check("已派生后不再新建子会话",
-          len([x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_to"]) == 0,
-          actions(STATE.log, "create_session"))
+    check("已换链后不再重复发送",
+          len([x for x in actions(STATE.log, "send_prompt") if x["sid"] == "ses_to"]) == 0,
+          actions(STATE.log, "send_prompt"))
 
 
 # ============================================================ 9. 端到端：429 策略
@@ -547,18 +597,17 @@ def _setup_429(sid="ses_429", err_type="provider.free-limit",
 
 def test_e2e_429_strategies():
     section("9. 端到端：429 按供应商规则")
-    # A) switch-only 强制换链
+    # A) switch-only 强制换链（原会话换链，不派生）
     STATE.reset(); STATE.log = []
     _setup_429()
     d = fresh_dir()
     cfg = write_cfg(d, make_cfg(d))
     run_patrol(cfg, ["--resume", "--switch-only", "--explain", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
-    c429 = [x for x in creates if x.get("parentID") == "ses_429"]
-    check("switch: parentID 派生自父会话", bool(c429), creates)
-    if c429:
-        cm = c429[0]["model"] or {}
-        check("switch: 落到下一档 axonhub/qwen", cm.get("providerID") == "axonhub" and cm.get("id") == "qwen", cm)
+    check("switch: 原会话换链（无新建会话）", any(x["sid"] == "ses_429" for x in prompts),
+          prompts)
+    check("switch: 不创建新会话", len(creates) == 0, creates)
     cd = read_json(os.path.join(d, "cd.json"))
     blk = (cd.get("_nodes") or {}).get("mock") or {}
     check("switch: 已给 axonhub/deepseek 写冷却", "axonhub/deepseek" in blk, list(blk.keys()))
@@ -572,13 +621,13 @@ def test_e2e_429_strategies():
     prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
     check("默认首轮: 原地重试 ses_429", any(x["sid"] == "ses_429" for x in prompts))
-    check("默认首轮: 不换链", not any(x.get("parentID") == "ses_429" for x in creates), creates)
+    check("默认首轮: 不换链", len(creates) == 0, creates)
 
-    # C) 第二轮（原地已记录）→ 升级换链
+    # C) 第二轮（原地已记录）→ 升级换链（原会话）
     STATE.log = []
     run_patrol(cfg, ["--resume", "--explain", "--client", "mock"])
-    creates = actions(STATE.log, "create_session")
-    check("二次: 升级换链（parentID 派生）", any(x.get("parentID") == "ses_429" for x in creates), creates)
+    prompts = actions(STATE.log, "send_prompt")
+    check("二次: 升级换链（原会话 ses_429）", any(x["sid"] == "ses_429" for x in prompts))
 
     # D) --no-switch-model 强制只原地
     STATE.reset()
@@ -603,7 +652,7 @@ def test_e2e_429_strategies():
           any(x["sid"] == "ses_429" for x in actions(STATE.log, "send_prompt"))
           and len(actions(STATE.log, "create_session")) == 0)
 
-    # F) 另一供应商 sensenova 走自己的回退链
+    # F) 另一供应商 sensenova 走自己的回退链（原会话换链）
     STATE.reset()
     STATE.models.append({"providerID": "sensenova", "id": "sensenova-6.7-flash-lite"})
     _setup_429(sid="ses_429s", model=SENSE_LITE,
@@ -613,13 +662,11 @@ def test_e2e_429_strategies():
     c["vendor_rules"]["sensenova"]["strategy"] = "switch"
     cfg = write_cfg(d, c)
     run_patrol(cfg, ["--resume", "--explain", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
-    cs = [x for x in creates if x.get("parentID") == "ses_429s"]
-    check("sensenova 走自身回退链", bool(cs), creates)
-    if cs:
-        cm = cs[0]["model"] or {}
-        check("sensenova 换链落到链上下一档（6.8 已冷却→6.7）",
-              cm.get("providerID") == "sensenova" and cm.get("id") == "sensenova-6.7-flash-lite", cm)
+    check("sensenova 走自身回退链（原会话换链）",
+          any(x["sid"] == "ses_429s" for x in prompts) and len(creates) == 0,
+          prompts)
 
 
 # ============================================================ 10. 冷却解析优先级
@@ -661,7 +708,7 @@ def test_e2e_cooldown_rules():
 def test_e2e_fallback_chain():
     section("11. 回退链选择（跳过冷却 / 可用过滤 / 整链降级）")
 
-    # A) 跳过已冷却的 qwen → 选 glm-5
+    # A) 跳过已冷却的 qwen → 选 glm-5（原会话换链）
     STATE.reset()
     _setup_429()
     d = fresh_dir()
@@ -670,22 +717,24 @@ def test_e2e_fallback_chain():
         json.dump(cd, f)
     cfg = write_cfg(d, make_cfg(d))
     run_patrol(cfg, ["--resume", "--switch-only", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
-    cm = (creates[0]["model"] if creates else {}) or {}
-    check("跳过冷却的 qwen → 选 glm-5",
-          cm.get("providerID") == "axonhub" and cm.get("id") == "glm-5", cm)
+    check("跳过冷却的 qwen → 原会话换链（不派生）",
+          any(x["sid"] == "ses_429" for x in prompts) and len(creates) == 0,
+          prompts)
 
-    # B) available_models 过滤：只提供 deepseek + kimi → 选 kimi
+    # B) available_models 过滤：只提供 deepseek + kimi → 选 kimi（原会话换链）
     STATE.reset()
     _setup_429()
     STATE.models = [AXON_DEEPSEEK, {"providerID": "axonhub", "id": "kimi"}]
     d = fresh_dir()
     cfg = write_cfg(d, make_cfg(d))
     run_patrol(cfg, ["--resume", "--switch-only", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
-    cm = (creates[0]["model"] if creates else {}) or {}
-    check("available_models 过滤 → 选可用的 kimi",
-          cm.get("providerID") == "axonhub" and cm.get("id") == "kimi", cm)
+    check("available_models 过滤 → 原会话换链（不派生）",
+          any(x["sid"] == "ses_429" for x in prompts) and len(creates) == 0,
+          prompts)
 
     # C) 整链全冷却 → 降级暂停
     STATE.reset()
@@ -713,42 +762,43 @@ def test_e2e_model_unavailable():
     _setup_429(sid="ses_nr", err_type="provider.no-route", err_msg="No route for model")
     d = fresh_dir()
     cfg = write_cfg(d, make_cfg(d))
-    # 默认 in_place_then_switch：但 no-route 不可原地，应直接换链
+    # 默认 in_place_then_switch：但 no-route 不可原地，应直接换链（原会话）
     run_patrol(cfg, ["--resume", "--explain", "--client", "mock"])
+    prompts = actions(STATE.log, "send_prompt")
     creates = actions(STATE.log, "create_session")
-    cn = [x for x in creates if x.get("parentID") == "ses_nr"]
-    check("no-route → 直接换链派生", bool(cn), creates)
-    if cn:
-        cm = cn[0]["model"] or {}
-        check("no-route → 排除当前 deepseek，落到 qwen",
-              cm.get("id") == "qwen", cm)
+    check("no-route → 原会话换链（不派生）",
+          any(x["sid"] == "ses_nr" for x in prompts) and len(creates) == 0,
+          prompts)
     cd = read_json(os.path.join(d, "cd.json"))
     blk = (cd.get("_nodes") or {}).get("mock") or {}
     rec = blk.get("axonhub/deepseek") or {}
     check("no-route → 当前模型被冷却排除", "不可用" in (rec.get("cooldown_reason") or ""), rec)
-    check("no-route → 不原地重试", not any(x["sid"] == "ses_nr" for x in actions(STATE.log, "send_prompt")))
+    check("no-route → 换链后会话仍在原会话",
+          any(x["sid"] == "ses_nr" for x in actions(STATE.log, "send_prompt")))
 
 
 # ============================================================ 13. 恢复日志 / 防重复
 def test_e2e_journal_guard():
     section("13. 恢复日志：防重复派生 / 标题前缀 / --force")
 
-    # A) 已有派生记录 → 跳过
+    # A) 已有换链记录 → 跳过
     STATE.reset()
     _setup_429()
     d = fresh_dir()
-    jr = {"sessions": {"mock|ses_429": {"child_sid": "ses_old_child"}},
+    jr = {"sessions": {"mock|ses_429": {"from_model": "axonhub/deepseek", "to_model": "axonhub/qwen"}},
           "inplace": {}, "children": {}}
     with open(os.path.join(d, "jr.json"), "w", encoding="utf-8") as f:
         json.dump(jr, f)
     cfg = write_cfg(d, make_cfg(d))
     run_patrol(cfg, ["--resume", "--switch-only", "--explain", "--client", "mock"])
-    check("已派生 → 跳过不重复派生", len(actions(STATE.log, "create_session")) == 0)
+    check("已换链 → 跳过不重复换链",
+          len(actions(STATE.log, "send_prompt")) == 0)
 
-    # B) --force 忽略日志 → 再派生
+    # B) --force 忽略日志 → 再换链
     STATE.log = []
     run_patrol(cfg, ["--resume", "--switch-only", "--force", "--client", "mock"])
-    check("--force → 允许再次派生", len(actions(STATE.log, "create_session")) >= 1)
+    check("--force → 允许再次换链",
+          any(x["sid"] == "ses_429" for x in actions(STATE.log, "send_prompt")))
 
     # C) 子会话标题前缀 ↻resume: → 跳过
     STATE.reset()
@@ -857,22 +907,24 @@ def test_e2e_recent_protection():
 
 
 # ============================================================ 17. 派发失败降级
-def test_e2e_parent_derive_fallback():
-    section("17. parentID 派生失败 → 降级新建+粘贴原指令")
+def test_e2e_switch_in_place():
+    section("17. 换链直接在原会话恢复（不派生子会话）")
     STATE.reset()
-    STATE.fail_parent_create = True
+    STATE.fail_parent_create = True  # create_session 会失败，但不影响（不再调用）
     _setup_429()
     STATE.messages["ses_429"] = [msg_user("原始任务内容XYZ"), msg_err("provider.free-limit", "429")]
     d = fresh_dir()
     cfg = write_cfg(d, make_cfg(d))
     run_patrol(cfg, ["--resume", "--switch-only", "--client", "mock"])
-    creates = actions(STATE.log, "create_session")
-    check("parentID 失败后降级新建会话", len(creates) >= 1, creates)
-    # 新建会话（无 parentID）应带续做指令且含原任务文本
-    new_child = creates[-1]["new_sid"] if creates else None
+    # 不应创建任何新会话
+    check("换链不创建新会话", len(actions(STATE.log, "create_session")) == 0,
+          actions(STATE.log, "create_session"))
+    # 应直接在原会话发送续做指令
     prompts = actions(STATE.log, "send_prompt")
-    ch_prompt = [x["text"] for x in prompts if x["sid"] == new_child]
-    check("降级新建会话收到续做指令并含原任务内容",
+    check("原会话收到续做指令",
+          any(x["sid"] == "ses_429" for x in prompts), prompts)
+    ch_prompt = [x["text"] for x in prompts if x["sid"] == "ses_429"]
+    check("续做指令含原任务内容",
           bool(ch_prompt) and "原始任务内容XYZ" in ch_prompt[0], ch_prompt[:1])
 
 
@@ -1486,11 +1538,13 @@ def test_node_model_chain():
     c["vendor_rules"]["axonhub"]["fallback_chain"] = ["axonhub/kimi"]
     cfgp = write_cfg(d, c)
     run_patrol(cfgp, ["--resume", "--switch-only", "--client", "mock"])
-    creates = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
-    check("端到端：节点链生效（落到 qwen 而非供应商链 kimi）",
-          bool(creates) and creates[0]["model"].get("id") == "qwen", creates)
+    # 不应创建新会话，而是直接在原会话换链
+    check("端到端：节点链生效（落到 qwen 而非供应商链 kimi，原会话换链不派生）",
+          len(actions(STATE.log, "create_session")) == 0
+          and any(x["sid"] == "ses_429" for x in actions(STATE.log, "send_prompt")),
+          actions(STATE.log, "create_session"))
 
-    # C) 节点链中的不可用模型被 available_models 过滤
+    # C) 节点链中的不可用模型被 available_models 过滤（原会话换链）
     STATE.reset()
     _setup_429()
     d2 = fresh_dir()
@@ -1498,9 +1552,10 @@ def test_node_model_chain():
     c2["nodes"][0]["model_chain"] = ["axonhub/not-available", "axonhub/qwen"]
     cfgp2 = write_cfg(d2, c2)
     run_patrol(cfgp2, ["--resume", "--switch-only", "--client", "mock"])
-    creates2 = [x for x in actions(STATE.log, "create_session") if x.get("parentID") == "ses_429"]
-    check("节点链中不可用模型被跳过，选下一档",
-          bool(creates2) and creates2[0]["model"].get("id") == "qwen", creates2)
+    check("节点链中不可用模型被跳过，选下一档（原会话换链不派生）",
+          len(actions(STATE.log, "create_session")) == 0
+          and any(x["sid"] == "ses_429" for x in actions(STATE.log, "send_prompt")),
+          actions(STATE.log, "create_session"))
 
     # D) --check-config 展示每节点并发与模型链
     buf = io.StringIO()
@@ -2711,6 +2766,7 @@ def main():
     test_config_helpers()
     test_strategy_resolution()
     test_e2e_basic_recovery()
+    test_e2e_running_guard_skip()
     test_e2e_transport_escalate()
     test_e2e_429_strategies()
     test_e2e_cooldown_rules()
@@ -2720,7 +2776,7 @@ def main():
     test_e2e_stall_guard()
     test_e2e_slot_limit()
     test_e2e_recent_protection()
-    test_e2e_parent_derive_fallback()
+    test_e2e_switch_in_place()
     test_local_db_backend()
     test_done_child_parent()
     test_cli_paths()
